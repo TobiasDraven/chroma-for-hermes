@@ -65,7 +65,7 @@ let _pluginRegister = null
 const _publishedThemeNames = new Set()
 
 // Replaced with the real version at build time (scripts/regenerate.py).
-const BUILD_STAMP = '2.10.0'
+const BUILD_STAMP = '2.10.1'
 
 // The Python half is optional: the Desktop half applies and previews themes
 // with no backend at all. When it is absent every backend call throws this exact
@@ -1402,11 +1402,23 @@ function importOutcomeNotice(label, minted, error) {
   }
 }
 
-async function deleteOwnedSkin(name, activeName) {
+/**
+ * Delete one skin.
+ *
+ * `force` is for a card the backend listed as UNINDEXED (a skin file whose
+ * provenance record did not survive a reinstall). The backend refuses a plain
+ * delete of such a file, because without a record it cannot tell Chroma's skin
+ * from one the user wrote by hand. The pane passes force only for a row the
+ * backend itself called unindexed, and the card says so before the click.
+ */
+async function deleteOwnedSkin(name, activeName, force) {
   if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
   // The active-skin guard is enforced by the caller first; this query is the
   // second line of defence, so a stale caller cannot delete the live theme.
-  const suffix = activeName ? '?active=' + encodeURIComponent(activeName) : ''
+  const query = []
+  if (activeName) query.push('active=' + encodeURIComponent(activeName))
+  if (force) query.push('force=true')
+  const suffix = query.length ? '?' + query.join('&') : ''
   return await _rest('skins/' + encodeURIComponent(name) + suffix, { method: 'DELETE' })
 }
 
@@ -1871,6 +1883,14 @@ function isSlug(value) {
 /** The pre-filled name for a fork: `<name>-copy`, always a valid slug. */
 function duplicateSlug(sourceName) {
   return (slug(sourceName) || 'skin') + '-copy'
+}
+
+/** The name a duplicate actually got. The backend grants a free name when the
+ *  requested one is taken, so the RESPONSE wins; the request is the fallback for
+ *  a backend that answers without one. One helper so the card, the toast and the
+ *  stored record can never disagree about which skin was written. */
+function duplicateResultName(result, requested) {
+  return (result && result.name) ? result.name : requested
 }
 
 /** The default label for a fork: the source's label plus ' copy'. */
@@ -2940,34 +2960,77 @@ function useActiveSkin() {
   return [active, setActive, live]
 }
 
-function normalizeLiveSkin(skin) {
-  const lightColors = (skin && (skin.light_colors || skin.colors)) || {}
-  const darkColors = (skin && skin.dark_colors) || null
-  const isHex = v => typeof v === 'string' && /^#([0-9a-f]{6})$/i.test(v)
-  const bg = isHex(lightColors.background) ? lightColors.background : isHex(lightColors.status_bar_bg) ? lightColors.status_bar_bg : ''
-  const text = isHex(lightColors.banner_text) ? lightColors.banner_text : isHex(lightColors.ui_text) ? lightColors.ui_text : ''
-  const isDark = bg ? luminance(bg) < 0.5 : text ? luminance(text) < 0.5 : true
-  const modeSupport = (lightColors && Object.keys(lightColors).length && darkColors && Object.keys(darkColors).length)
-    ? 'dynamic' : (darkColors && Object.keys(darkColors).length ? 'dark' : 'light')
-  const g = (typeof OWNED_GATEWAY !== 'undefined' && OWNED_GATEWAY.get) ? OWNED_GATEWAY.get(skin && skin.name) : null
+/** Title-case a slug for a card label: `dark-lcars-copy` -> `Dark Lcars Copy`. */
+function titleCaseName(name) {
+  return String(name || '').replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+}
+
+/** The ONE shaper for a skin that arrives from outside the catalogue — a live
+ *  `skin.changed` payload or a backend `/skins` row. Both must produce the same
+ *  scene shape, or a card drawn from one store cannot be compared with a card
+ *  drawn from the other and the two silently drift. */
+function shapeScene({ name, label, lightColors, darkColors, description, category, source, typography }) {
+  const light = (lightColors && typeof lightColors === 'object') ? lightColors : {}
+  const dark = (darkColors && typeof darkColors === 'object') ? darkColors : null
+  const lightKeys = Object.keys(light).length
+  const darkKeys = dark ? Object.keys(dark).length : 0
+  const modeSupport = (lightKeys && darkKeys) ? 'dynamic' : (darkKeys ? 'dark' : 'light')
+  const g = (typeof OWNED_GATEWAY !== 'undefined' && OWNED_GATEWAY && OWNED_GATEWAY.get) ? OWNED_GATEWAY.get(name) : null
   const out = {
-    name: skin.name,
-    label: skin.name.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
-    description: skin.description || 'Newly installed skin',
-    category: 'New',
-    source: 'live',
+    name: name,
+    label: label || titleCaseName(name),
+    description: description || 'Newly installed skin',
+    category: category || 'New',
+    source: source,
     modeSupport: modeSupport,
-    lightColors: lightColors,
-    darkColors: darkColors || undefined,
-    lightName: g && g.light ? g.light : (lightColors && Object.keys(lightColors).length ? skin.name : null),
-    darkName: g && g.dark ? g.dark : (darkColors && Object.keys(darkColors).length ? skin.name : null),
-    colors: lightColors
+    lightColors: light,
+    darkColors: dark || undefined,
+    lightName: g && g.light ? g.light : (lightKeys ? name : null),
+    darkName: g && g.dark ? g.dark : (darkKeys ? name : null),
+    colors: light,
+    typography: (typography && typeof typography === 'object') ? typography : undefined
   }
   if (g) {
     if (g.light) out.gatewayLightName = g.light
     if (g.dark) out.gatewayDarkName = g.dark
   }
   return out
+}
+
+function normalizeLiveSkin(skin) {
+  return shapeScene({
+    name: skin && skin.name,
+    label: skin && skin.label,
+    lightColors: (skin && (skin.light_colors || skin.colors)) || {},
+    darkColors: (skin && skin.dark_colors) || null,
+    description: skin && skin.description,
+    category: 'New',
+    source: 'live'
+  })
+}
+
+/** A backend `/skins` row becomes a scene the grid can draw.
+ *
+ *  The row is the backend's own truth and now carries both palettes, so a skin
+ *  whose Desktop record did not survive a reinstall still gets a card — and with
+ *  it the delete/rename/export actions the user needs. `source: 'backend'` keeps
+ *  it out of Chroma's imported-theme store: it is not an import, and stamping it
+ *  `'owned'` would resurrect a skin the user deleted. */
+function backendSceneFromRow(row) {
+  const scene = shapeScene({
+    name: row && row.name,
+    label: row && row.label,
+    lightColors: (row && row.lightColors) || {},
+    darkColors: (row && row.darkColors) || null,
+    description: (row && row.description) || 'Skin owned by the gateway backend',
+    category: (row && row.category) || 'New',
+    source: 'backend',
+    typography: row && row.typography
+  })
+  // Carried so the delete confirm can say WHY it is asking twice: the backend has
+  // no record of this file, so it needs an explicit force to trash it.
+  if (row && row.unindexed) scene.unindexed = true
+  return scene
 }
 
 function gatewaySkinNameFor(scene, mode) {
@@ -3592,7 +3655,13 @@ function ThemeCardDeleteConfirm({ scene, managing, onDelete, onCancel }) {
   useEffect(() => { focusFirstIn(noRef.current) }, [])
   const name = scene.label || scene.name
   return [
-    jsx('span', { key: 'q', className: 'text-(--ui-text-tertiary)', children: 'Delete? It goes to the trash.' }),
+    jsx('span', {
+      key: 'q',
+      className: 'text-(--ui-text-tertiary)',
+      children: scene.unindexed
+        ? 'Delete anyway? Chroma has no record of this skin. It goes to the trash.'
+        : 'Delete? It goes to the trash.'
+    }),
     jsx('button', {
       key: 'yes',
       type: 'button',
@@ -5133,6 +5202,26 @@ function splitUsableSkins(list) {
   return { usable, unusable }
 }
 
+/** The grid's scene list, pure: catalogue + imported + live + one synthesized
+ *  card per backend row that has no card yet.
+ *
+ *  The backend listing is the source of every owned skin. A row whose name is
+ *  already drawn by SKINS, IMPORTED_SKINS or a live `skin.changed` payload keeps
+ *  that card; only a row with NO card is synthesized, so a name is never
+ *  reported twice. Pure so the suite can drive the grid without a DOM. */
+function paneSkinList(owned, live) {
+  const known = new Set(SKINS.map(s => s && s.name))
+  const imported = IMPORTED_SKINS.filter(s => !known.has(s.name))
+  const liveScenes = (Array.isArray(live) ? live : [])
+    .filter(s => s && !known.has(s.name) && !IMPORTED_SKINS.some(x => x.name === s.name))
+  const liveNames = new Set(liveScenes.map(s => s.name))
+  const backend = Object.values(owned || {})
+    .filter(row => row && hasUsableSkinName(row.name) && !known.has(row.name)
+      && !IMPORTED_SKINS.some(x => x.name === row.name) && !liveNames.has(row.name))
+    .map(backendSceneFromRow)
+  return splitUsableSkins([...imported, ...SKINS, ...liveScenes, ...backend])
+}
+
 /**
  * Last line of defence behind the validation above. If a card still throws
  * during render, React unmounts the whole tree by default; this keeps the page
@@ -5402,7 +5491,11 @@ function ThemePicker() {
     }
     setManaging(name)
     try {
-      const result = await deleteOwnedSkin(name, active)
+      // A card drawn from an UNINDEXED backend row can still be deleted, but only
+      // with the explicit force the backend asks for: it cannot prove it wrote
+      // that file. The confirm dialog says as much before this runs.
+      const row = owned && owned[name]
+      const result = await deleteOwnedSkin(name, active, !!(row && row.unindexed))
       haptic('tap')
       // The backend half is gone; drop the pane's own copies so the card actually
       // leaves the list instead of lingering as a scene with no manage actions.
@@ -5490,11 +5583,7 @@ function ThemePicker() {
     setMode(desktopModeFor(profile, hostRenderedMode))
   }, [profile, hostRenderedMode])
 
-  const { usable: allSkins, unusable: unusableSkins } = useMemo(() => {
-    const known = new Set(SKINS.map(s => s.name))
-    const imported = IMPORTED_SKINS.filter(s => !known.has(s.name))
-    return splitUsableSkins([...imported, ...SKINS, ...live.filter(s => !known.has(s.name) && !IMPORTED_SKINS.some(x => x.name === s.name))])
-  }, [live, importedTick])
+  const { usable: allSkins, unusable: unusableSkins } = useMemo(() => paneSkinList(owned, live), [live, importedTick, owned])
 
   // A stored or backend entry with no usable name cannot be drawn. Say so once
   // instead of letting one bad entry white-screen the gallery.
@@ -5506,6 +5595,19 @@ function ThemePicker() {
       })
     }
   }, [unusableSkins])
+
+  // A synthesized backend card has to be applicable the moment it appears, not
+  // at the next boot: register() ran from the static catalogue only, so the
+  // hand-off would refuse its own name and the provider would repaint the
+  // previous skin. reRegisterSceneTheme is idempotent (same contribution id),
+  // so a re-read is a refresh, never a duplicate.
+  useEffect(() => {
+    for (const scene of allSkins) {
+      if (scene && scene.source === 'backend') {
+        try { reRegisterSceneTheme(scene) } catch (e) { }
+      }
+    }
+  }, [allSkins])
 
   const importTweakcn = async () => {
     const ref = importRef.trim()
@@ -5822,7 +5924,7 @@ function ThemePicker() {
     setDuplicating(scene.name)
     try {
       const result = await duplicateSkin(body.to, body.label, body.light, body.dark, body.typography)
-      const made = (result && result.name) ? result.name : body.to
+      const made = duplicateResultName(result, body.to)
       await foldDuplicate(made, body.light, body.dark, body.typography)
       haptic('tap')
       host.notify({
@@ -5850,7 +5952,7 @@ function ThemePicker() {
     setEditorBusy('fork')
     try {
       const result = await duplicateSkin(body.to, body.label, body.light, body.dark, body.typography)
-      const made = (result && result.name) ? result.name : body.to
+      const made = duplicateResultName(result, body.to)
       await foldDuplicate(made, body.light, body.dark, body.typography)
       haptic('tap')
       host.notify({

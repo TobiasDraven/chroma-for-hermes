@@ -147,6 +147,78 @@ class SkinListingTests(BackendTestCase):
         self.assertEqual(index["provenance-check"]["source"], "chroma")
         self.assertTrue(index["provenance-check"]["importedAt"])
 
+    def _row(self, name):
+        return next(r for r in self.api.list_chroma_skins()["skins"] if r["name"] == name)
+
+    def test_a_listing_row_carries_both_palettes(self):
+        """A row is enough to draw a card: both palettes ride along, read from
+        the same file the listing already opens for typography."""
+        self.api.import_skin(
+            self.api.ImportRequest(
+                name="paletted",
+                description="Paletted",
+                theme={
+                    "colors": {"background": "#101010", "foreground": "#eeeeee"},
+                    "darkColors": {"background": "#000000", "foreground": "#dddddd"},
+                },
+            )
+        )
+        row = self._row("paletted")
+        self.assertEqual(row["lightColors"]["background"], "#101010")
+        self.assertEqual(row["darkColors"]["background"], "#000000")
+
+    def test_an_unindexed_yaml_is_listed_as_an_orphan_with_its_palettes(self):
+        """The defect: an index record lost to a reinstall left the YAML
+        invisible — no card, and therefore no way to delete it."""
+        skins = Path(self.home) / "skins"
+        skins.mkdir(parents=True, exist_ok=True)
+        (skins / "orphan-fork.yaml").write_text(
+            self.api._dump_skin_yaml({
+                "name": "orphan-fork",
+                "description": "Fork whose record did not survive",
+                "colors": {"background": "#123456"},
+                "light_colors": {"background": "#123456"},
+                "dark_colors": {"background": "#000000"},
+            }),
+            encoding="utf-8",
+        )
+        row = self._row("orphan-fork")
+        self.assertFalse(row["owned"])
+        self.assertTrue(row["unindexed"])
+        self.assertEqual(row["source"], "orphan")
+        self.assertEqual(row["label"], "Fork whose record did not survive")
+        self.assertEqual(row["category"], "")
+        self.assertTrue(row["cliCapable"])
+        self.assertFalse(row["missing"])
+        self.assertEqual(row["gateway"], {})
+        self.assertEqual(row["lightColors"]["background"], "#123456")
+        self.assertEqual(row["darkColors"]["background"], "#000000")
+
+    def test_a_transport_prefixed_file_is_not_listed_as_an_orphan(self):
+        """`theme-picker-*` files are mode-locked gateway transports, not owned
+        skins; they belong to a built-in scene, not to the picker's grid."""
+        skins = Path(self.home) / "skins"
+        skins.mkdir(parents=True, exist_ok=True)
+        (skins / "theme-picker-nord-light.yaml").write_text("name: 'x'\n", encoding="utf-8")
+        names = [r["name"] for r in self.api.list_chroma_skins()["skins"]]
+        self.assertNotIn("theme-picker-nord-light", names)
+
+    def test_an_owned_skins_per_mode_transports_are_not_listed_as_orphans(self):
+        """The `<skin>-light`/`<skin>-dark` files `_ensure_owned_pairs` mints are
+        projections of their skin, not second skins of their own."""
+        self._import("paired")
+        names = [r["name"] for r in self.api.list_chroma_skins()["skins"]]
+        self.assertEqual(names.count("paired"), 1)
+        self.assertNotIn("paired-light", names)
+        self.assertNotIn("paired-dark", names)
+
+    def test_an_indexed_name_is_never_also_listed_as_an_orphan(self):
+        """A name must appear once: indexed rows win, and their file is never
+        scanned again as though it had no record."""
+        self._import("counted-once")
+        rows = self.api.list_chroma_skins()["skins"]
+        self.assertEqual([r["name"] for r in rows].count("counted-once"), 1)
+
     def test_import_refuses_a_builtin_and_a_second_write(self):
         from fastapi import HTTPException
 
@@ -175,16 +247,39 @@ class DeleteTests(BackendTestCase):
         with self.assertRaises(HTTPException):
             self.api.delete_skin("nord")
 
-    def test_refuses_a_skin_chroma_does_not_own(self):
-        """A hand-written skin has no provenance record. We must not delete work
-        the plugin never created."""
+    def test_deletes_an_unindexed_skin(self):
+        """A file with no provenance record (its index entry did not survive a
+        reinstall) is still reachable: it is listed as an orphan, and delete
+        trashes it exactly like an owned skin. The index is left alone — there
+        is no record to pop, and writing one would invent an ownership."""
+        skins = Path(self.home) / "skins"
+        skins.mkdir(parents=True, exist_ok=True)
+        (skins / "handmade.yaml").write_text(
+            "name: 'handmade'\ndescription: 'Hand made'\n", encoding="utf-8"
+        )
+
+        row = next(r for r in self.api.list_chroma_skins()["skins"] if r["name"] == "handmade")
+        self.assertTrue(row["unindexed"], "the picker must be able to reach it first")
+
+        # Without a record, a plain delete is REFUSED: the file is
+        # indistinguishable from one the user wrote by hand.
         from fastapi import HTTPException
 
-        (Path(self.home) / "skins").mkdir(parents=True, exist_ok=True)
-        (Path(self.home) / "skins" / "handmade.yaml").write_text("name: 'handmade'\n", encoding="utf-8")
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(HTTPException) as refused:
             self.api.delete_skin("handmade")
-        self.assertTrue((Path(self.home) / "skins" / "handmade.yaml").is_file())
+        self.assertEqual(refused.exception.status_code, 409)
+        self.assertIn("force", str(refused.exception.detail))
+        self.assertTrue((skins / "handmade.yaml").is_file(), "the refusal must not touch the file")
+
+        result = self.api.delete_skin("handmade", force=True)
+        self.assertTrue(result["deleted"])
+        self.assertTrue(result["unindexed"])
+        self.assertTrue(result["forced"])
+        self.assertFalse((skins / "handmade.yaml").is_file())
+        trashed = Path(result["trashed"])
+        self.assertTrue(trashed.is_file(), "the file must survive in the trash")
+        self.assertIn("_trash", trashed.parts)
+        self.assertEqual(self.api._read_index(), {}, "no record existed, and none may be invented")
 
     def test_refuses_a_path_traversal_name(self):
         from fastapi import HTTPException
@@ -1089,7 +1184,7 @@ class OverrideTests(EditorTestCase):
 
 
 class DuplicateTests(EditorTestCase):
-    """E2 — POST /skins/duplicate forks a palette; the server resolves nothing."""
+    """E2 — POST /skins/duplicate forks a palette; a collision gets a free name."""
 
     def _dup(self, **kw):
         return self.api.duplicate_skin(self.api.DuplicateRequest(**kw))
@@ -1124,14 +1219,42 @@ class DuplicateTests(EditorTestCase):
         self._dup(to="readable", light={"background": "#123456"})
         self.assertEqual(self.api.get_skin("readable")["light"]["background"], "#123456")
 
-    def test_refuses_collision_with_an_owned_skin(self):
-        from fastapi import HTTPException
-
+    def test_grants_the_first_free_name_when_the_requested_one_is_taken(self):
+        """The pane guesses `<name>-copy`; when that collides the backend grants
+        the first free name instead of dead-ending the user behind a 409."""
         self._import("taken")
-        with self.assertRaises(HTTPException) as ctx:
-            self._dup(to="taken", light={"background": "#000000"})
-        self.assertEqual(ctx.exception.status_code, 409)
-        self.assertIn("taken", str(ctx.exception.detail))
+        result = self._dup(to="taken", label="Taken Again", light={"background": "#000000"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["name"], "taken-2")
+        self.assertTrue(result["renamed"])
+        target = Path(result["path"])
+        self.assertTrue(target.is_file())
+        parsed = __import__("yaml").safe_load(target.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["name"], "taken-2")
+        self.assertIn("taken-2", self.api._read_index())
+
+    def test_skips_every_taken_suffix(self):
+        self._import("taken")
+        self._import("taken-2")
+        result = self._dup(to="taken", light={"background": "#000000"})
+        self.assertEqual(result["name"], "taken-3")
+        self.assertTrue(Path(result["path"]).is_file())
+        self.assertIn("taken-3", self.api._read_index())
+
+    def test_grants_a_free_name_when_only_a_file_blocks_it(self):
+        """A collision with an UNINDEXED file is granted too: the picker lists
+        that file as an orphan, so the user can see what is in the way."""
+        skins = Path(self.home) / "skins"
+        skins.mkdir(parents=True, exist_ok=True)
+        (skins / "ghost.yaml").write_text("name: 'ghost'\n", encoding="utf-8")
+        result = self._dup(to="ghost", light={"background": "#000000"})
+        self.assertEqual(result["name"], "ghost-2")
+        self.assertTrue(Path(result["path"]).is_file())
+
+    def test_a_free_request_is_not_reported_as_renamed(self):
+        result = self._dup(to="spare", light={"background": "#000000"})
+        self.assertEqual(result["name"], "spare")
+        self.assertFalse(result["renamed"])
 
     def test_refuses_collision_with_a_core_name(self):
         from fastapi import HTTPException

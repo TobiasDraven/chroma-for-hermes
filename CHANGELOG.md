@@ -5,6 +5,30 @@ Notable changes to Chroma are documented here. This project uses
 
 ## [Unreleased]
 
+## [2.10.1] - 2026-11-16
+
+A forked skin that survived a reinstall is no longer a dead end. It used to keep
+its claim on its name while losing its card: the backend listed it and refused the
+name, and the pane had nowhere to draw it, so the user could neither delete it nor
+fork again.
+
+### Fixed
+
+- A skin the backend owns now always has a card, even when the Desktop-side record
+  did not survive a reinstall. `GET /skins` carries both palettes, so a card is
+  drawn from the backend's own listing and registered as a Desktop theme.
+- `POST /skins/duplicate` grants the first free name instead of refusing with 409:
+  `<base>`, then `<base>-2` … `<base>-50`, chosen inside the index lock against
+  both the index and the filesystem. The response names the skin actually
+  written, and the pane shows that name.
+- `GET /skins` reports **unindexed** skins — a YAML with no provenance record — so
+  a file can never again be invisible while it still occupies its name.
+- Deleting an unindexed skin requires an explicit `force`: without a record the
+  backend cannot tell Chroma's skin from one the user wrote by hand, so the plain
+  delete still refuses and the pane asks first, on the card, in those words.
+- A failed index write after a fork now rolls back the minted per-mode transports
+  too, so a half-written fork cannot surface as two phantom skins.
+
 ## [2.10.0] - 2026-11-10
 
 Chroma no longer paints Desktop's theme itself. The Desktop ThemeProvider is the

@@ -308,7 +308,7 @@ router = APIRouter()
 
 @router.get("/skins")
 def list_chroma_skins() -> dict[str, Any]:
-    """Every skin Chroma owns, with the two facts the picker cannot infer.
+    """Every skin Chroma owns — and every unindexed skin file it can see.
 
     `cliCapable` -- the engine reads top-level *.yaml only, so a skin is visible
     to the CLI exactly while its file sits there.
@@ -316,26 +316,35 @@ def list_chroma_skins() -> dict[str, Any]:
     `missing` -- the index remembers a skin whose file is gone (a manual delete,
     or a crash between the two writes). Reported rather than hidden, because a
     silently dropped entry is a skin the user cannot explain the absence of.
+
+    `unindexed` -- a top-level YAML with no provenance record (its index entry
+    did not survive a reinstall). Reported too: a skin the pane cannot see is a
+    skin the user cannot delete. Each row carries its palettes so a card can be
+    drawn from the listing alone.
     """
     _ensure_owned_pairs()
     skins_dir = _skins_dir()
     index = _read_index()
     skins = []
+    seen: set[str] = set()
     for name, meta in sorted(index.items()):
         record = meta if isinstance(meta, dict) else {}
         path = skins_dir / f"{name}.yaml"
         present = path.is_file()
-        # Typography is additive on the skin file. A missing or unreadable file
-        # must not take the listing down, so it degrades to {} like an older
-        # skin that never carried fonts.
+        # Typography and palettes are additive on the skin file. A missing or
+        # unreadable file must not take the listing down, so each degrades to {}
+        # like an older skin that never carried fonts or per-mode palettes.
         typography: dict[str, str] = {}
+        light: dict[str, str] = {}
+        dark: dict[str, str] = {}
         if present:
             try:
                 parsed = _read_skin_file(path)
                 if isinstance(parsed.get("typography"), dict):
                     typography = {str(k): str(v) for k, v in parsed["typography"].items()}
+                light, dark = _row_palettes(parsed)
             except (OSError, HTTPException):
-                typography = {}
+                typography, light, dark = {}, {}, {}
         skins.append(
             {
                 "name": name,
@@ -347,6 +356,8 @@ def list_chroma_skins() -> dict[str, Any]:
                 # existed simply has none, and reads back as "" rather than
                 # failing to load (E0).
                 "category": record.get("category") or "",
+                "lightColors": light,
+                "darkColors": dark,
                 "typography": typography,
                 "owned": True,
                 "cliCapable": present,
@@ -354,6 +365,52 @@ def list_chroma_skins() -> dict[str, Any]:
                 "gateway": record.get("gateway") or _derive_gateway(name, skins_dir),
             }
         )
+        seen.add(name)
+
+    # Unindexed skins: the YAML survived but its provenance record did not (a
+    # reinstall, a crashed write). They are listed so the user can reach the one
+    # action they need — delete. Per-mode transports are excluded by their prefix
+    # and by the names the index's gateway maps derive, never by a filename guess.
+    derived = _derived_transport_names()
+    try:
+        candidates = sorted(skins_dir.glob("*.yaml"))
+    except OSError as exc:
+        logger.warning("chroma: could not scan the skins dir for unindexed skins: %s", exc)
+        candidates = []
+    for entry in candidates:
+        stem = entry.stem
+        if stem in seen or stem.startswith(TRANSPORT_PREFIX) or stem in derived:
+            continue
+        try:
+            parsed = _read_skin_file(entry)
+        except (OSError, HTTPException):
+            parsed = {}
+        description = parsed.get("description")
+        label = description.strip() if isinstance(description, str) and description.strip() else stem
+        typography = {}
+        if isinstance(parsed.get("typography"), dict):
+            typography = {str(k): str(v) for k, v in parsed["typography"].items()}
+        light, dark = _row_palettes(parsed)
+        skins.append(
+            {
+                "name": stem,
+                "label": label,
+                "source": "orphan",
+                "category": "",
+                "lightColors": light,
+                "darkColors": dark,
+                "typography": typography,
+                "owned": False,
+                "unindexed": True,
+                "cliCapable": True,
+                "missing": False,
+                "gateway": {},
+            }
+        )
+        seen.add(stem)
+
+    # The whole list, indexed and orphan alike, ordered by name.
+    skins.sort(key=lambda r: r.get("name") or "")
     return {"ok": True, "count": len(skins), "skins": skins}
 
 # Names Chroma must never mint, because a built-in already owns them.
@@ -828,12 +885,19 @@ def _rollback_rename(src: Path, dst: Path, original_text: str) -> str:
 
 
 @router.delete("/skins/{name}")
-def delete_skin(name: str, active: str = "") -> dict[str, Any]:
-    """Remove a skin Chroma imported.
+def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, Any]:
+    """Remove a skin Chroma imported — or an unindexed skin file it lists.
 
     Deletion MOVES the file into the trash directory rather than unlinking it.
     A mistaken click is then recoverable without a backup, which matters because
     the button sits one hover away from the card the user meant to apply.
+
+    A file with no provenance record is NOT deleted on request alone: without a
+    record, Chroma cannot tell a skin it wrote from one the user wrote by hand,
+    and a default delete would then be a delete of someone else's file. The
+    caller must pass `force=True`, and the pane does so only for a card it drew
+    from the backend's own unindexed listing, after saying so on the card.
+    Nothing is ever unlinked; forced or not, the file goes to the trash.
     """
     clean = _guard_name(name, field="skin name")
 
@@ -847,7 +911,11 @@ def delete_skin(name: str, active: str = "") -> dict[str, Any]:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
             raise _index_error(exc) from exc
-        record = _owned_record(clean, index)
+        # Deliberately NOT `_owned_record`, which refuses an unknown name: an
+        # absent record is exactly the unindexed skin this route now accepts.
+        record = index.get(clean)
+        if not isinstance(record, dict):
+            record = {}
 
         if (active or "").strip().lower() == clean:
             raise HTTPException(409, f"'{clean}' is the active skin; switch to another theme first")
@@ -859,6 +927,42 @@ def delete_skin(name: str, active: str = "") -> dict[str, Any]:
             index.pop(clean, None)
             _write_index_or_500(index)
             return {"ok": True, "name": clean, "deleted": False, "note": "the file was already gone; the record is removed"}
+
+        if not record:
+            # An UNINDEXED skin: its file exists but its provenance record did not
+            # survive (a reinstall, a crashed write). It is LISTED so the user can
+            # reach it, but its delete needs an explicit `force`: with no record,
+            # this file is indistinguishable from one the user wrote by hand, and
+            # a plain delete would then destroy a skin Chroma never owned.
+            if not force:
+                raise HTTPException(
+                    409,
+                    f"'{clean}' has no provenance record, so Chroma cannot tell "
+                    "whether it wrote this skin; pass force=true to remove it anyway "
+                    "(it is moved to the trash, never unlinked)",
+                )
+            # Trash the file exactly as an owned delete would, and leave the index
+            # alone — there is no record to pop, and writing one would claim an
+            # ownership we do not have.
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
+            try:
+                os.replace(target, trashed)
+            except OSError as exc:
+                raise HTTPException(
+                    500, f"could not move the skin to the trash ({trashed.name}): {exc}"
+                ) from exc
+
+            logger.info("trashed unindexed skin %s -> %s", target, trashed)
+            return {
+                "ok": True,
+                "name": clean,
+                "deleted": True,
+                "unindexed": True,
+                "forced": bool(force),
+                "trashed": str(trashed),
+                "label": clean,
+            }
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
@@ -1373,6 +1477,20 @@ def _read_skin_file(path: Path) -> dict[str, Any]:
             current = None
             data[key] = _unscalar(value)
     return data
+
+
+def _row_palettes(data: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """A listing row's (light, dark) palettes, straight from the parsed skin.
+
+    `light_colors` falls back to the shared `colors` (a single-polarity skin ships
+    one palette); `dark_colors` has NO fallback, because a file with no dark block
+    is a light-only skin and the pane's mode support must say so. Anything absent
+    becomes {} rather than raising: the picker lists what is on disk even when a
+    file cannot be parsed."""
+    def _string_map(value: Any) -> dict[str, str]:
+        return {str(k): str(v) for k, v in value.items()} if isinstance(value, dict) else {}
+
+    return _string_map(data.get("light_colors") or data.get("colors")), _string_map(data.get("dark_colors"))
 
 
 def _transport_path(scene: str, mode: str) -> Path:
@@ -2138,13 +2256,41 @@ def _new_owned_record(
     return record
 
 
+# How many names `POST /skins/duplicate` tries before giving up: `<base>` itself,
+# then `<base>-2` … `<base>-50`. The bound stops a pathological base from walking
+# the directory forever; when it is hit the honest answer is a 422.
+MAX_DUPLICATE_NAMES = 50
+
+
+def _free_duplicate_name(base: str, index: dict[str, Any], skins_dir: Path) -> tuple[str, bool]:
+    """The first free fork name for `base`, and whether it differs from `base`.
+
+    "Free" means BOTH no file on disk AND no record in the index: either alone
+    would collide — a file this call would overwrite, or a name the picker still
+    resolves. Callers hold `_INDEX_LOCK`, so the check and the write are one step.
+    """
+    for attempt in range(MAX_DUPLICATE_NAMES):
+        candidate = base if attempt == 0 else f"{base}-{attempt + 1}"
+        if candidate in index or (skins_dir / f"{candidate}.yaml").exists():
+            continue
+        return candidate, candidate != base
+    raise HTTPException(
+        422,
+        f"no free name left for '{base}' (tried '{base}' through "
+        f"'{base}-{MAX_DUPLICATE_NAMES}'); delete a skin or choose another name",
+    )
+
+
 @router.post("/skins/duplicate")
 def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
     """Fork a scene's effective palette into a brand-new owned skin.
 
     The result is a first-class skin: CLI-visible at the top level, individually
     deletable, exportable — written through the same `_dump_skin_yaml` path the
-    importer uses."""
+    importer uses. When the requested name is taken, the first free one is
+    granted instead (`<base>-2`, `-3`…), and the response names the skin actually
+    written; a collision is never a 409.
+    """
     to = _guard_name(req.to, field="new name")
 
     oversized = _theme_too_large({"colors": req.light, "darkColors": req.dark})
@@ -2163,18 +2309,6 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
         )
 
     label = (req.label or "").strip()
-    target = _skins_dir() / f"{to}.yaml"
-
-    # Only the blocks the pane actually sent: an absent role stays absent, and a
-    # whole absent mode stays absent (no empty `dark_colors:` key).
-    data: dict[str, Any] = {"name": to, "description": label or to}
-    if light:
-        data["colors"] = light
-        data["light_colors"] = light
-    if dark:
-        data["dark_colors"] = dark
-    if typography:
-        data["typography"] = typography
 
     with _INDEX_LOCK:
         try:
@@ -2182,11 +2316,26 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
         except IndexUnreadableError as exc:
             raise _index_error(exc) from exc
 
-        # Checked inside the lock so two duplicates of one name cannot both pass.
-        if target.exists():
-            raise HTTPException(409, f"skin '{to}' already exists; choose another name")
+        # A collision is not a refusal: the caller guessed a name, so the server
+        # grants the first free one (`<base>`, then `-2`…). Checked against BOTH
+        # the index and the filesystem inside the lock, so two concurrent forks
+        # of one name cannot both take the same slot. A 409 remains only for a
+        # forbidden name, which `_guard_name` already refused above.
+        to, renamed = _free_duplicate_name(to, index, _skins_dir())
+        target = _skins_dir() / f"{to}.yaml"
 
         _assert_mint_capacity()
+
+        # Only the blocks the pane actually sent: an absent role stays absent, and
+        # a whole absent mode stays absent (no empty `dark_colors:` key).
+        data: dict[str, Any] = {"name": to, "description": label or to}
+        if light:
+            data["colors"] = light
+            data["light_colors"] = light
+        if dark:
+            data["dark_colors"] = dark
+        if typography:
+            data["typography"] = typography
 
         try:
             _atomic_write_text(target, _dump_skin_yaml(data))
@@ -2210,8 +2359,12 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
         try:
             _write_index(index)
         except OSError as exc:
-            # A file with no provenance is a skin the picker can never manage.
+            # A file with no provenance is a skin the picker can never manage —
+            # and its per-mode transports would be counted as skins of their own
+            # on the next listing, so they go back too.
             _unlink_quietly(target)
+            for mode in ("light", "dark"):
+                _unlink_quietly(_skins_dir() / f"{to}-{mode}.yaml")
             raise HTTPException(
                 500,
                 f"the skin file was written but the provenance index could not be "
@@ -2220,7 +2373,7 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
             ) from exc
 
     logger.info("duplicated a palette into skin %s", target)
-    return {"ok": True, "name": to, "path": str(target)}
+    return {"ok": True, "name": to, "path": str(target), "renamed": renamed}
 
 
 # --- E3: packs -------------------------------------------------------------
