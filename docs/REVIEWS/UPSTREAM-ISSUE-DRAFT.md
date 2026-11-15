@@ -6,14 +6,16 @@ Requested by @teknium1 in the catalog review of PR #149767:
 > Please open a hermes-agent issue asking for a hook, such as a persisted
 > THEMES_AREA contribution, instead of writing core's user-theme store.
 
-Not filed. A public issue on someone else's repository is the Captain's call.
-Post with:
+**FILED 2026-11-16:** https://github.com/NousResearch/hermes-agent/issues/156281
+No duplicate existed; nearest relative is #121896 (Settings → Appearance door map).
 
-```
-gh issue create --repo NousResearch/hermes-agent \
-  --title "Desktop: let a plugin's THEMES_AREA contribution survive a restart" \
-  --body-file docs/REVIEWS/UPSTREAM-ISSUE-DRAFT.md
-```
+The draft below was corrected before filing. The first version claimed the boot
+path "persists the coerced value", which the source does not do: `storedSkin`
+keeps the RAW pick and `committedName` re-resolves on `registryVersion`, so the
+contributed skin does arrive — one or more frames late. The filed body states
+what the code does: the first frame paints the default, `setTheme` normalises
+whatever it is handed (so an early call persists the default), and a plugin has
+no supported way to make a contribution durable.
 
 ---
 

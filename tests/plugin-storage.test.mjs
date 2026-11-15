@@ -108,3 +108,17 @@ test('without a host store, Chroma still keeps its own keys only', async () => {
     assert.ok(key.startsWith('chroma-'), `only chroma-* keys may be written, saw ${key}`)
   }
 })
+
+test('the source never WRITES an app-owned key, only reads one', async () => {
+  // The review's item 2, enforced at the source: reading the app's stores once as
+  // a seed is sanctioned; writing them is not. A read is getItem; a write is
+  // setItem / removeItem / storeWrite, and none of them may name an app key.
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile(new URL('../chroma/desktop/plugin.template.js', import.meta.url), 'utf8')
+  const APP_KEYS = ['SKIN_KEY', 'MODE_KEY', 'PROFILE_SKINS_KEY', 'PROFILE_MODES_KEY', 'LEGACY_APP_THEMES_KEY']
+  const writes = [...source.matchAll(/(setItem|removeItem|storeWrite)\(\s*(?:window\.localStorage\.)?\s*([A-Z_]+_KEY)\b/g)]
+    .filter(match => APP_KEYS.includes(match[2]))
+
+  assert.deepEqual(writes.map(m => m[0]), [], 'no write may target an app-owned key')
+  assert.ok(source.includes("getItem(LEGACY_APP_THEMES_KEY)"), 'the one sanctioned read is still there')
+})
