@@ -1,8 +1,8 @@
 # Chroma for Hermes
 
-![Chroma for Hermes — banner art](docs/chroma-banner.png)
+![Chroma for Hermes — banner art](../docs/chroma-banner.png)
 
-**A hard fork of [Hermes Theme Picker](https://github.com/jdtimothy/hermes-theme-picker), originally by Joshua Timothy.** · [See what changed](CHANGELOG.md)
+**A hard fork of [Hermes Theme Picker](https://github.com/jdtimothy/hermes-theme-picker), originally by Joshua Timothy.** · [See what changed](../CHANGELOG.md)
 
 > **Credits and provenance.** Chroma is a fork. The original plugin — its theme
 > catalog, its bundled skin packs, and the apply path that hands theme switches
@@ -19,7 +19,7 @@ gallery of beautiful, one-click themes, led by Dynamic Themes that include both
 light and dark modes. Pick a style and watch it appear instantly across every
 device connected to your gateway — including the CLI.
 
-![Chroma for Hermes showing Dynamic Themes in dark mode](docs/hermes-chroma.png)
+![Chroma for Hermes showing Dynamic Themes in dark mode](../docs/hermes-chroma.png)
 
 ## Highlights
 
@@ -48,7 +48,8 @@ device connected to your gateway — including the CLI.
   your chat, or reloading Hermes.
 - **Works offline** — the catalog is embedded in the plugin, and themes are also
   available in **Settings → Appearance** when the gateway is unavailable.
-- **Made to stick** — each profile remembers its theme and mode across restarts.
+- **Made to stick** — each profile remembers its theme and mode across restarts;
+  Hermes Desktop's own ThemeProvider persists the choice, not Chroma.
 - **Bring your own theme** — paste a TweakCN preset (a name or a URL), shadcn or
   TweakCN CSS, a Windows Terminal scheme, a Base16/Base24 palette, or a VS Code
   color theme and it applies to this Desktop right away. With the Python backend
@@ -202,10 +203,13 @@ the Desktop does not load paints as an empty box.
 
 A selection is applied in two coordinated steps:
 
-1. The plugin repaints the current Desktop in place and saves the selected
-   theme and mode for the active profile.
-2. It sends the matching light or dark skin to the active gateway, which
-   broadcasts the palette to every connected Desktop and CLI.
+1. The plugin hands the scene name and mode to Hermes Desktop's ThemeProvider
+   through the SDK. The provider repaints the app, sets native chrome and
+   persists the choice for the active profile. Chroma writes no root token,
+   boot hint or app-owned storage key.
+2. Under scope "Everywhere" it also sends the skin through
+   `config.set('skin', …)`; the gateway broadcasts it to every connected Desktop
+   and CLI. Under "This profile" that broadcast is skipped.
 
 The local catalog remains available if the gateway is offline. A warning tells
 you when only the local Desktop was updated.
@@ -218,7 +222,7 @@ hermes config set display.skin <theme-name>
 
 ## Add your own skins
 
-Start with **`docs/THEME-PACK-CREATION.md`** — it maps all 43 colour surfaces, states
+Start with **`../docs/THEME-PACK-CREATION.md`** — it maps all 43 colour surfaces, states
 which ten a new skin must decide (`design_spec: v2`), gives the derivation rules for
 the other 33, and covers the colour science (OKLCH ramps, contrast, signals) and
 typography. Every skin in the catalogue today is marked `design_spec: v1` and stays
@@ -269,49 +273,52 @@ the rebuilt `desktop/plugin.js` into Hermes Desktop and reload plugins.
 
 ## What it touches
 
-Chroma is a Desktop plugin. This is everything it does outside its own pane.
+Chroma is a Desktop plugin. This is everything it does outside its own pane;
+the code-cited inventory is in [the repository's disclosure](../docs/DISCLOSURE.md).
 
 - **Network:** one `GET`, and only when you paste a TweakCN preset name or URL
   into the import box. The reachable endpoint set is
   `https://tweakcn.com/r/themes/<name>.json`: a bare preset name is expanded to
   that URL, a `tweakcn.com` page URL is rewritten to it, and a URL on any other
   host, or on any scheme other than `https://`, is refused rather than fetched.
-  No credential, cookie or authorisation header is sent with it, and the
-  response is parsed as JSON and never evaluated as code. Nothing else leaves
-  the machine: no telemetry, no analytics, no update check, no remote code. The
-  catalogue ships inside `plugin.js`.
-- **Writes:** the theme choice through `config.set('skin', …)`, and fourteen
-  localStorage keys in the Desktop's own storage. Seven are the plugin's own:
+  No credential, cookie or authorisation header is sent with it, and the reply
+  is size-checked, parsed as JSON and never evaluated as code. Nothing else
+  leaves the machine: no telemetry, no analytics, no update check, no remote
+  code. The catalogue ships inside `plugin.js`.
+- **Appearance:** applying a skin is a hand-off to Hermes Desktop's own
+  ThemeProvider (`setTheme` / `setMode`, or `requestTheme` outside React;
+  `previewTheme` / `clearThemePreview` for previews). Chroma writes **no** CSS
+  token, `data-hermes-*` attribute, native-chrome hook or boot key — the
+  provider owns all of them. There are no `hermes-boot-*` keys in the renderer
+  and no writes to any `hermes-desktop-*` key. The upstream SDK-gap request is
+  filed as `NousResearch/hermes-agent#156281`.
+- **Writes — ten keys, all ours.** Plugin state lives in `chroma-*` keys through
+  the host's `ctx.storage` (`hermes.plugin.chroma.*`) with a `chroma-*`
+  localStorage fallback where no store is offered:
 
   | Key | What it holds |
   |---|---|
+  | `chroma-imported-themes-v1` | themes Chroma imported |
+  | `chroma-imported-seeded-v1` | one-shot seed marker |
+  | `chroma-overrides-v1` | synchronous boot mirror of the backend override store |
+  | `chroma-appearance-v1` | Chroma's own last-applied theme/mode per profile |
   | `chroma-packs-v1` | which theme packs are enabled |
-  | `chroma-overrides-v1` | the mirror of the per-skin palette edits |
   | `chroma-favorites-v1` | the starred skins |
   | `chroma-apply-scope-v1` | the apply scope, per profile |
   | `chroma-card-shape-v1` | the card shape |
   | `chroma-card-size-v1` | the card size |
   | `chroma-group-mode-v1` | the gallery's grouping lens |
 
-  and seven are the app's own keys, which the plugin reads and writes so a
-  contributed theme survives a restart — the plugin never invents a new
-  app-owned key:
-
-  | Key | What it holds |
-  |---|---|
-  | `hermes-desktop-user-themes-v1` | the themes the user imported |
-  | `hermes-desktop-theme-v2` | the global active theme |
-  | `hermes-desktop-mode-v1` | the global active mode |
-  | `hermes-desktop-profile-themes-v1` | the active theme, per profile |
-  | `hermes-desktop-profile-modes-v1` | the active mode, per profile |
-  | `hermes-boot-background` | the boot hint for the title bar |
-  | `hermes-boot-color-scheme` | the boot hint for the colour scheme |
-
-  The backend half writes skin YAML and a small `skins/.chroma/` index under
-  your Hermes home when you create or edit a skin.
-- **Reads:** the Hermes skin directory — the backend reads it, the Desktop half
-  does not — and the localStorage keys listed above. No credential store, no
-  browser profile, no shell. The plugin has no `requires_env` and no tools.
+  The chosen skin is also broadcast through `config.set('skin', …)` when the
+  scope is "Everywhere". With the backend installed, skin YAML and a small
+  `.chroma/` index live under your Hermes home's **runtime**
+  `skins/` directory — not this repository's `skins-v2/` build input.
+- **Reads:** the backend reads the Hermes skin directory. The only app-owned
+  keys the renderer touches are **reads**: `hermes-desktop-user-themes-v1` once
+  as a seed for older installs, and `hermes-desktop-theme-v2`, `-mode-v1` and
+  the per-profile keys as a fallback when Chroma has no saved value. None is
+  ever written. No credential store, no browser profile, no shell. The plugin
+  has no `requires_env` and no tools.
 
 ## Project layout
 
@@ -326,6 +333,7 @@ chroma/                          the shipped package; the catalog installs this 
   dashboard/                     the FastAPI backend
   install/                       the Desktop and the gateway installers
 docs/                            repo documentation; never shipped
+  DISCLOSURE.md                  code-cited inventory of everything the plugin touches
   SPEC.md                        surfaces, features, backend contract, acceptance commands
   TASKS.md                       open work, adjudicated gate findings, quality-gate debt
   ARCH.md                        layout, build pipeline, load-time constraints, test strategy
@@ -353,9 +361,9 @@ plugins or restart Hermes.
 
 The gateway half leaves two kinds of file behind, and neither is removed for
 you: the 188 `theme-picker-*.yaml` transports in `~/.hermes/skins/` (written by
-`install/install-gateway-skins.sh`), and the `skins/.chroma/` sidecar that holds
-the skin index, overrides and trash. Delete those yourself if you want a clean
-gateway. Your own skins are never removed.
+`install/install-gateway-skins.sh`), and the `~/.hermes/skins/.chroma/` sidecar
+that holds the skin index, overrides and trash. Delete those yourself if you
+want a clean gateway. Your own skins are never removed.
 
 ## FAQ
 

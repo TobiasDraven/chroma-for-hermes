@@ -69,10 +69,16 @@ Theme state belongs to the app's ThemeProvider. The plugin only calls the SDK �
 
 ## Storage ownership
 
-Plugin-owned `chroma-*` keys, plus the app's own `hermes-desktop-*` /
-`hermes-boot-*` appearance keys the code mirrors for boot-time theme resolution
-(`desktop/plugin.template.js:69-73`). The plugin never invents new app-owned
-keys.
+The renderer writes only `chroma-*` keys, through the host's `ctx.storage`
+(`hermes.plugin.chroma.*`) when it is synchronous and a `chroma-*`
+localStorage shim otherwise. There are ten: imported themes and their seed
+marker, the overrides boot mirror, Chroma's own appearance map, apply scope,
+card shape/size, grouping lens, favourites and packs. **No `hermes-desktop-*`
+or `hermes-boot-*` key is written**: the provider owns appearance, the root
+tokens, native chrome and the boot hints. App-owned keys are read only as a
+one-shot seed / fallback for older installs; the upstream SDK-gap request is
+`NousResearch/hermes-agent#156281`. See `docs/DISCLOSURE.md` §2 and
+`docs/SPEC.md` §"Storage keys".
 
 ## Test architecture
 
@@ -94,10 +100,25 @@ foreign `tests` package is earlier on `PYTHONPATH`.
 
 ## Backend architecture
 
-- `APIRouter`, registered in an order that matters (see SPEC).
-- Writes are atomic (`_atomic_write_text`), and a skin is written BEFORE its index
-  entry, so a crash leaves an unindexed skin rather than an index pointing at
-  nothing.
-- Deletion moves to a trash dir; nothing is destroyed.
+- `APIRouter` with twenty routes, mounted at `/api/plugins/chroma/` (the full
+  table is in `docs/SPEC.md`). Static POST subpaths (`/skins/rename`,
+  `/skins/duplicate`) are kept ahead of `/skins/{name}`; the dynamic pair uses
+  GET/PUT, so method matching keeps them distinct.
+- Writes are atomic (`_atomic_write_text`) and a skin is written BEFORE its
+  index entry, so a crash leaves an unindexed skin rather than an index entry
+  pointing at nothing. `GET /skins` reports both `unindexed` files (a YAML with
+  no provenance record) and `missing` files (a record whose YAML vanished).
 - Name handling is guarded (`_guard_name`, `_is_unsafe_name`) before any path is
-  built.
+  built; core Desktop theme names are refused so a fork cannot shadow a native
+  theme.
+- Deletion **moves** the skin and its per-mode transports into `_trash/`; it
+  never unlinks. An unindexed file needs explicit `force=true`, because without
+  a record Chroma cannot tell its own file from one the user wrote by hand.
+  `POST /trash/purge` is the only unlinking route (30-day retention by default;
+  a negative retention is refused).
+- `POST /skins/duplicate` resolves a taken name to `<base>-2` … `<base>-50`
+  inside the index lock, and a failed index write removes the new file and its
+  transports so no orphan is left behind.
+- Overrides are records beside the authored catalogue, not mutations of it; a
+  write re-mints the scene's gateway transports and rolls the record back if
+  minting fails. Packs are metadata: members stay ordinary top-level skins.

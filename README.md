@@ -6,10 +6,10 @@
 
 <p align="center">
   <a href="https://github.com/TobiasDraven/chroma-for-hermes/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TobiasDraven/chroma-for-hermes/ci.yml?branch=main&label=CI"></a>
-  <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
-  <img alt="Version 2.9.1" src="https://img.shields.io/badge/version-2.9.1-6f42c1">
+  <a href="chroma/LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
+  <img alt="Version 2.10.2" src="https://img.shields.io/badge/version-2.10.2-6f42c1">
   <img alt="94 skins" src="https://img.shields.io/badge/skins-94-ff5fa2">
-  <img alt="527 tests" src="https://img.shields.io/badge/tests-527%20passing-2ea44f">
+  <img alt="303 JS tests" src="https://img.shields.io/badge/tests-303%20JS-2ea44f">
   <img alt="Platforms" src="https://img.shields.io/badge/desktop-Windows%20%7C%20macOS%20%7C%20Linux-4c8eda">
 </p>
 
@@ -78,6 +78,40 @@ Platform installers for the plugin and its gateway transports live in `chroma/in
 `docs/gallery.html` renders every skin, light and dark, on one page. GitHub shows it as
 source — download the file and open it in a browser to see the swatches.
 
+## What it touches
+
+Chroma is a Desktop plugin; this is everything it does outside its own pane.
+Full, code-cited evidence is in [`docs/DISCLOSURE.md`](docs/DISCLOSURE.md).
+
+- **Network:** one outbound `GET`, only when you paste a TweakCN preset name or
+  URL into the import box. The reachable endpoint set is
+  `https://tweakcn.com/r/themes/<name>.json`: other hosts, plain `http` and
+  malformed URLs are refused, and the URL is rebuilt from the preset slug. No
+  credential, cookie or authorisation header is sent; the response is parsed
+  as JSON and never evaluated. No telemetry, analytics, update check or remote
+  code.
+- **Appearance:** applying a skin is a hand-off to Hermes Desktop's own
+  ThemeProvider through the SDK (`setTheme` / `setMode`, `requestTheme` outside
+  React; `previewTheme` / `clearThemePreview` for previews). Chroma writes no
+  CSS token, root attribute, native-chrome hook or boot hint. No `hermes-boot-*`
+  key appears anywhere in the renderer, and no `hermes-desktop-*` key is
+  written; those keys are only read as a one-shot seed for older installs. The
+  upstream SDK-gap request is `NousResearch/hermes-agent#156281`.
+- **Storage:** ten plugin-owned `chroma-*` keys through the host's `ctx.storage`
+  (`hermes.plugin.chroma.*`) with a `chroma-*` localStorage fallback. Imported
+  themes, the seed marker, the overrides boot mirror, Chroma's own appearance
+  map, apply scope, card shape/size, grouping lens, favourites and packs.
+  App-owned `hermes-desktop-*` keys are read, never written.
+- **Gateway and files:** the chosen skin goes through
+  `config.set('skin', …)`, a host RPC. With the optional backend installed,
+  skin YAML and a `.chroma/` index live under `HERMES_HOME/skins/`; deletes
+  move files to a recoverable trash, and only `POST /trash/purge` unlinks.
+  A repo-local `skins-v2/` catalogue is a build input, not a runtime write.
+- **Nothing else:** no agent tools, hooks or middleware, no credentials, no
+  shell or child process started by the plugin (optional install helpers are
+  run deliberately by the user), no background daemon, no self-updater.
+  Built with significant AI assistance; the maintainer is a hobby coder.
+
 ## Repository layout
 
 ```
@@ -99,6 +133,8 @@ gateway-skins/             mode-locked transports, generated from the catalogue 
 scripts/                   regenerate, package checks, analysis
 tests/                     node:test suites + helpers; fixtures/ holds pinned parity data
 docs/                      SPEC, ARCH, DECISIONS, TASKS, plans
+  DISCLOSURE.md            code-cited inventory of everything the plugin touches
+  catalog/chroma.yaml      the ready-to-PR catalog entry
   chroma-banner.png        the banner above
   palette-strip.svg        the palette strip above
   gallery.html             every skin on one page
@@ -122,11 +158,15 @@ hermes plugins validate chroma                            # host admission gate
 ```
 
 Use the **system** node for the syntax check. The Hermes-bundled node is first on `PATH` and its
-`node --test` reports "stdin is not a tty".
+`node --test` reports "stdin is not a tty". The JS suite is **303/303**
+(`node --test tests/*.test.mjs`). The Python suite runs with
+`python -m pytest tests/ -q`; its test count moves as backend hardening cases
+land, so record the count at the exact commit you pin rather than quoting an
+older one.
 
 ## Licence
 
-MIT — see `LICENSE`. Chroma is a hard fork of
+MIT — see [`chroma/LICENSE`](chroma/LICENSE). Chroma is a hard fork of
 [jdtimothy/hermes-theme-picker](https://github.com/jdtimothy/hermes-theme-picker) (MIT), with the
 picker, the backend and the catalogue rebuilt around skins rather than transient themes.
 Third-party ideas and copied code are credited in `THIRD_PARTY_NOTICES.md`.

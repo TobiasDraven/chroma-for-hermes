@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -29,6 +30,9 @@ CORE_TARGET = 30
 PACK_RANGE = (10, 20)
 ALL_PACKS = ("core", "earth", "cyberpunk", "zen", "retro", "noir", "studio")
 ENERGIES = {"quiet", "balanced", "vivid"}
+# The writer emits six-digit lowercase hex. Anything else is a corrupt palette,
+# not a colour the gateway can resolve — refuse it here, not at runtime.
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 # The design spec a skin was authored against. v1 = the 43-key palette as found.
 # v2 = ten surfaces plus fonts (docs/THEME-PACK-CREATION.md); the other keys
 # derive, so a v2 skin is not finished if one of the ten is missing.
@@ -63,13 +67,28 @@ def main() -> int:
     labels: dict[str, str] = {}
 
     files = sorted(Path(args.dir).glob("*.yaml"))
+    # The writer and the skin engine load *.yaml only. A .yml sibling counts in
+    # a human's file list but never in the gate's: call it out instead of letting
+    # a mis-named skin pass silently.
+    for stray in sorted(Path(args.dir).glob("*.yml")):
+        failures.append(f"{stray.name}: .yml is never loaded; rename it to .yaml")
     if not files:
         print("FAIL no skin files in", args.dir)
         return 1
 
     for path in files:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        name = data.get("name") or path.stem
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            failures.append(f"{path.name}: could not be parsed ({type(exc).__name__}: {exc})")
+            continue
+        if not isinstance(data, dict):
+            failures.append(f"{path.name}: is not a YAML mapping")
+            continue
+        raw_name = data.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            failures.append(f"{path.name}: has no string 'name'")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else path.stem
         if name in seen:
             failures.append(f"{name}: duplicate id")
         seen.add(name)
@@ -91,6 +110,13 @@ def main() -> int:
                 failures.append(f"{name}: {mode} has no background")
             elif not palette.get("ui_accent"):
                 failures.append(f"{name}: {mode} has no ui_accent")
+            if isinstance(palette, dict):
+                for key, value in palette.items():
+                    if not isinstance(value, str) or not HEX_RE.match(value.strip()):
+                        failures.append(
+                            f"{name}: {mode}.{key} has invalid colour {value!r}; "
+                            "expected #rrggbb"
+                        )
 
         pack = data.get("pack")
         if pack not in packs:

@@ -1,8 +1,14 @@
 # Submitting Chroma to the Hermes plugin catalog
 
-Status: **PR opened 2026-11-06 — NousResearch/hermes-agent#149767, pinned to `494770b`. Both gates read `action_required`: GitHub holds workflows on a first-time contributor's PR until a Nous maintainer approves the run. Nothing has executed there yet.** This file is the record of what the catalog
-asks for and where we stand against it. It is not a substitute for the
-authoritative rules. The ready-to-PR entry lives in `docs/catalog/chroma.yaml`, pinned to `494770b`.
+Status: **PR #149767 opened 2026-11-06 at pin `494770b`, where both gates read
+`action_required`** (GitHub holds workflows on a first-time contributor's PR
+until a maintainer approves the run). That pin is historical: the submission
+now targets **2.10.2**, after the provider-only rewrite in 2.10.0 and the
+orphan/duplicate fixes in 2.10.1. Re-pin at submission time — the catalog SHA
+must describe the tree the reviewer will fetch. This file records what the
+catalog asks for and where we stand; it is not a substitute for the
+authoritative rules. The ready-to-PR entry is `docs/catalog/chroma.yaml`, whose
+`sha:` is likewise a historical placeholder until re-pinned.
 
 Authoritative sources (read from `origin/main` on 2026-11-06, not from a local
 checkout — the installed tree was a month stale and three rules had moved):
@@ -31,13 +37,14 @@ repo: https://github.com/TobiasDraven/chroma-for-hermes
 subdir: chroma
 sha: <the pushed tip of this repo — pinned at PR time>
 description: >-
-  Browse, import and apply Hermes skins from the Desktop, including TweakCN
-  imports that mint real gateway skins so the CLI and every connected Desktop
-  follow the change.
+  Browse, import and manage 94 Hermes skins from a Desktop pane. Applies themes
+  only through Hermes Desktop's own ThemeProvider — no CSS tokens, native chrome
+  or boot keys are written. One user-initiated GET to tweakcn.com on import;
+  only chroma-* storage keys are written, never app-owned keys.
 maintainer: TobiasDraven
 tier: community
 category: desktop
-version: "2.9.1"
+version: "2.10.2"
 requires_hermes: ">=0.22.2"
 readme: true
 capabilities:
@@ -98,15 +105,15 @@ Rules that shape those values:
 | 3 | No self-updating code | no fetcher, no remote `plugin.js`, no update check; the only external request is the user-initiated TweakCN import, whose reachable endpoint set is `https://tweakcn.com/r/themes/<name>.json` (Disclosure, below) |
 | 4 | SHA bumps are new PRs | process |
 | 5 | Owner or major contributor submits | repo owner: TobiasDraven |
-| 6 | Declared capabilities match reality | `hermes plugins validate chroma` → `capability probe -- register() ran in isolation`, `declared tools / hooks / middleware -- matches registrations`, `built-in tool collisions -- no tools to check`. The probe imports the package and diffs the recorded registrations against the manifest, so this check is now **enforced by the gate**, not by inspection. Independently: `ctx.register` × 5 area contributions, `ctx.rest` × 1, and no `register_tool`/`register_hook`/`register_middleware` in either half (`chroma/desktop/plugin.template.js:6225-6261`; `rg` over `chroma/desktop/plugin.template.js` and `chroma/dashboard/plugin_api.py` → no matches) |
+| 6 | Declared capabilities match reality | `hermes plugins validate chroma` → `capability probe -- register() ran in isolation`, `declared tools / hooks / middleware -- matches registrations`, `built-in tool collisions -- no tools to check`. The probe imports the package and diffs the recorded registrations against the manifest, so this check is **enforced by the gate**, not by inspection. Independently: five `ctx.register` sites (`THEMES_AREA`, `ROUTES_AREA`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `STATUSBAR_AREAS.right`), `ctx.rest` × 1, `ctx.storage` for our own state, and no `register_tool`/`register_hook`/`register_middleware` in either half (`grep -oE 'ctx\.[a-zA-Z_]+' chroma/desktop/plugin.template.js`; `rg` over both halves → no matches) |
 | 7 | Install scanner runs at admission | `hermes plugins validate chroma` → `security scan — safe`, `Validation passed` |
 | 8 | Desktop plugins stay inside the SDK surface | `hermes plugins validate chroma` → `desktop surface — stays inside the plugin SDK surface` |
 | 9 | No runtime overrides of Hermes core | `hermes plugins validate chroma` → `no core override — no runtime rebinds of Hermes core` |
 | 10 | Dependency security policy | the Python half imports `fastapi` and `pydantic` (`chroma/dashboard/plugin_api.py:291-292`), and the manifest declares **no** `python_dependencies`: it sets `python_runtime: external` instead. The host provides both packages — they are Hermes core dependencies (`pyproject.toml:71,137`) and the bundled dashboard plugins (`kanban`, `hermes-achievements`) import them the same way with no declaration. The gate prints `python dependencies — external runtime (plugin manages its own)`. Declaring them would make Chroma a uv workspace member and put it back on the install-time resolver path, which is what this release removes. `tests/test_dependency_contract.py` is the permanent gate. |
 | 11 | Credentials come through Hermes | the plugin reads no credential store and declares no `requires_env` |
 | 12 | Approvals and unattended runs respected | the plugin spawns no shell and no child process |
-| 13 | Risky behaviour is disclosed | README §"What it touches" — the reachable TweakCN endpoint set, all fourteen localStorage keys, and the skin YAML writes under the Hermes home; the same disclosure is in the PR body below |
-| 14 | Compatibility metadata is truthful | `version` 2.9.1 agrees across `VERSION`, `plugin.yaml`, `chroma/dashboard/manifest.json` and both build stamps (`chroma/desktop/plugin.js`, `chroma/desktop/plugin.template.js`); `scripts/check-package.py` enforces the first four. `requires_hermes: ">=0.22.2"` |
+| 13 | Risky behaviour is disclosed | `docs/DISCLOSURE.md` and README §"What it touches" — the reachable TweakCN endpoint set, all ten `chroma-*` storage keys (host `ctx.storage` with localStorage fallback), the `config.set('skin', …)` RPC, the skin YAML writes under `HERMES_HOME`, the read-only seed of app keys, and the explicit statement that no app-owned key or native chrome is written. The same disclosure is in `docs/catalog/chroma.yaml` and the PR body below |
+| 14 | Compatibility metadata is truthful | The submitted version is **2.10.2**; `VERSION`, `chroma/plugin.yaml`, `chroma/dashboard/manifest.json` and both build stamps (`chroma/desktop/plugin.js`, `chroma/desktop/plugin.template.js`) must all say 2.10.2 at the pinned commit. `python scripts/check-package.py` enforces that agreement, and `hermes plugins validate chroma` checks the manifest. `requires_hermes: ">=0.22.2"` in both the entry and `plugin.yaml` |
 | 15 | No skins or forks of bundled plugins | Chroma is a standalone plugin, not a restyled bundled one; the 94 skins were scrubbed of the host's own built-ins in 2.6.0 |
 | 16 | One listing per plugin lineage | checked all 690 catalog entries: no `theme-picker`, no `chroma`. The upstream fork is **not** listed, so we do not compete with a listed entry — the PR will still say "Derived from jdtimothy/hermes-theme-picker (MIT)" |
 | 17 | No unscannable executable payloads | plain source only: `.js`, `.py`, `.yaml`, `.md`. No binaries, no `.pyc`, no archives. Checked at HEAD with `git ls-tree -r --name-only HEAD` filtered to `pyc/pyo/so/dll/exe/node/wasm/zip/tar/gz/whl` → no matches. `chroma/dashboard/__pycache__/` exists untracked on the dev machine and must stay untracked |
@@ -123,16 +130,15 @@ behind. Three changes matter:
    `plugin.yaml` said `0.22.2` was drift, and is fixed.
 2. **Rule 8 now warns on the reviewer's behalf.** The desktop-surface check
    flags raw `window.hermesDesktop` bridge calls and app markup selected any
-   other way (`[data-slot]`, `[data-tree-*]` in CSS, `closest()`). We have no
-   markup selectors at all — no `[data-slot]`, no `[data-tree-*]`, no
-   `closest(` — and two bridge calls, `setTitleBarTheme` and `setNativeTheme`
-   (`chroma/desktop/plugin.template.js:2178-2179`). Those are the two the
-   Desktop's own theme context calls when it repaints, and the SDK exposes no
-   equivalent (`apps/desktop/src/sdk/index.ts` has neither name). So this is a
-   **warning, not a failure**; it is disclosed in the entry description, and the
-   honest next step is to ask for an SDK hook rather than to patch around it.
-   Removing our calls and letting the app do it is a candidate simplification —
-   it needs a desktop walk before it can be claimed.
+   other way (`[data-slot]`, `[data-tree-*]` in CSS, `closest()`). There are no
+   markup selectors and no bridge calls at all: `grep -nE 'setTitleBarTheme|
+   setNativeTheme|data-slot|data-tree-|closest\(' chroma/desktop/plugin.template.js`
+   returns nothing. 2.10.0 removed the two bridge calls the review objected to
+   and hands the switch to the provider through the SDK (`useTheme`,
+   `requestTheme`). The gate now prints `desktop surface — stays inside the
+   plugin SDK surface`. The remaining SDK gap — a contributed theme cannot be
+   made durable at boot without writing core's store — is filed as
+   `NousResearch/hermes-agent#156281`; Chroma reads those keys only as a seed.
 3. **Rule 9 now also flags private methods.** Every call to a private method of
    a core object the plugin is handed (`db._execute_write(...)`) is reported.
    `grep -nE "\._[a-z]|^from hermes|^import hermes|setattr\(|sys\.modules"` over
@@ -144,9 +150,11 @@ login backend.
 
 ### The gate's own output
 
-The block below is the real `hermes plugins validate . --install-deps` output at
-pin `f685593`, run through the Hermes CLI (which works on this host; an earlier
-note calling it broken is obsolete). It exits **0** and prints **no warnings**.
+The block below is historical validation output at pin `f685593`, when the
+admission command was run from the plugin directory with `--install-deps`. The
+command is now `hermes plugins validate chroma` (or `… --install-deps`);
+re-run it at the new pin. It exits **0** and prints **no warnings**; the local
+CLI works on this host (an earlier note calling it broken is obsolete).
 
 ```text
 OK manifest -- plugin.yaml parses
@@ -172,9 +180,10 @@ Validation passed.
 The structural gate is green too: `scripts/validate_plugin_catalog.py` (the copy
 from `origin/main`, not the local stale one) against `docs/catalog/chroma.yaml`
 prints `OK: 1 file(s) valid`. The pinned-source gate was replicated by hand at
-the same pin: fresh clone, checkout `1d7b5a4`, `hermes plugins validate .
---install-deps` in `chroma/` → `Validation passed`, and all three image URLs
-return `200` at that commit.
+the same pin: fresh clone, checkout `1d7b5a4`, `hermes plugins validate chroma
+--install-deps` → `Validation passed`, and all three image URLs return `200` at
+that commit. On this host the current tree also passes `hermes plugins validate
+chroma` (exit 0, no warnings, `Validation passed`).
 
 The capability probe is the line that matters most. An earlier tree had no
 `__init__.py`, and the gate then printed
@@ -220,42 +229,40 @@ Neither finding changes the verdict: the scanner's verdict is `safe`, and only
 > on any other host, or on any scheme other than `https://`, is refused rather
 > than fetched. The request is user-initiated and carries no credential, cookie
 > or authorisation header; the response is parsed as JSON and never evaluated.
-> The plugin writes fourteen localStorage keys — seven `chroma-*` of its own and
-> seven `hermes-desktop-*` / `hermes-boot-*` the app already owns — and, through
-> its backend, skin YAML plus a `skins/.chroma/` index under the Hermes home.
-> It also writes the app's root theme attributes and custom properties (the
-> same `data-hermes-theme` / `data-hermes-mode` / `--theme-*` protocol Desktop's
-> own provider writes) and hands the switch to the provider through the SDK's
-> `setTheme`/`setMode`. It reads no credential store, no browser profile, and
-> runs no shell command. No telemetry, no analytics, no update check.
+> The plugin writes the chosen skin through `config.set('skin', …)`, skin YAML
+> plus a `.chroma/` index under `HERMES_HOME/skins/`, and ten `chroma-*` storage
+> keys through `ctx.storage` (localStorage fallback). It writes **no**
+> `hermes-desktop-*` or `hermes-boot-*` key, no CSS token and no native-chrome
+> hook: the Desktop ThemeProvider is the only painter, and those app keys are
+> read only as a one-shot seed. The SDK-gap request is
+> `NousResearch/hermes-agent#156281`. It reads no credential store, no browser
+> profile, and runs no shell command. No telemetry, no analytics, no update
+> check. Full evidence: `docs/DISCLOSURE.md`.
 >
 > **Lineage:** derived from jdtimothy/hermes-theme-picker (MIT). The palettes
 > are the upstream authors' MIT work; see `THIRD_PARTY_NOTICES.md`.
 >
-> **Evidence:** `hermes plugins validate chroma` exits 0 with no warnings, and its
-> capability probe runs — `capability probe -- register() ran in isolation`,
-> `declared tools / hooks / middleware -- matches registrations` — as does
-> `security scan -- safe`; the JS suite is **266/266**
-> (`node --test tests/*.test.mjs`) and the Python suite is **217 passed, 4
-> skipped** (`python -m pytest tests/ -q`) with two cases red — see the note
-> below; the catalogue and package contract gates are green; the build is
-> reproducible from a clean checkout (byte-identical `plugin.js` and 188
-> transports).
+> **Evidence:** `hermes plugins validate chroma` exits 0 with no warnings on
+> this host, and its capability probe runs — `capability probe -- register()
+> ran in isolation`, `declared tools / hooks / middleware -- matches
+> registrations` — as does `security scan -- safe` and `desktop surface --
+> stays inside the plugin SDK surface`. The JS suite is **303/303**
+> (`node --test tests/*.test.mjs`); the Python suite runs with
+> `python -m pytest tests/ -q` and must be green at the pinned commit — record
+> its count there, since backend hardening cases are still landing. The
+> catalogue and package contract gates are green; the build is reproducible
+> from a clean checkout (byte-identical `plugin.js` and 188 transports).
 >
-> The admission gate is a LOCAL check. The Hermes CLI is broken on this
-> machine (`cannot recover dependency publication … run 'hermes pm repair'`), so
-> the validator was run as a library — the exact code path the CLI runs — from
-> the host checkout; CI runs `scripts/check-package.py` instead, which checks
-> the same facts without the CLI. Run `hermes plugins validate chroma` on the
-> machine that carries the CLI before opening the PR.
+> The admission gate is a LOCAL check; CI runs `scripts/check-package.py` and
+> the catalog structural/pinned-source gates. Re-run `hermes plugins validate
+> chroma` on the machine that opens the PR, at the re-pinned commit.
 
 ## Procedure
 
-1. **Fix the two red Python cases.** `tests/test_regenerate.py::ThemeCatalogTests::test_cliffwade_v1_1_0_files_match_the_pinned_hash_manifest`
-   and `…::test_updated_cliff_pack_has_fifty_complete_pairs` both read the
-   retired v1 `skins/` table, which this campaign archived out of the
-   repository. Delete them or retarget them at the shipped catalogue; the
-   suite is otherwise 217 passed, 4 skipped, and green at 219.
+1. **Confirm the gates at the pin.** The two Python cases that used to read the
+   retired v1 `skins/` table are gone. Re-run the JS and Python suites at the
+   exact commit you pin and record the counts there; do not carry an older
+   number into the PR description.
 2. Finish the acceptance walk on the target machine. Tag nothing before it.
 3. `git rev-parse HEAD` → the pin. Confirm the tree is clean and CI is green on
    that exact commit.
@@ -273,4 +280,7 @@ Neither finding changes the verdict: the scanner's verdict is `safe`, and only
   declare.
 - Querying the app's own markup (`data-slot`, `data-testid`, …) to restyle core
   UI, or patching a core function. The pane draws only its own surface.
+- Writing the app's own keys or painting its root tokens/native chrome. The
+  provider owns them; the reviewed fix removed our writes, and the SDK gap is
+  tracked upstream (`NousResearch/hermes-agent#156281`).
 - A pin that moves after review. The SHA is the trust model.

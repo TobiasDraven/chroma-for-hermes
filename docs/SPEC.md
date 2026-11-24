@@ -7,8 +7,10 @@ mint real gateway skins so the CLI and every connected Desktop follow a change.
 A hard fork of "Hermes Theme Picker" by Joshua Timothy (`jdtimothy/hermes-theme-picker`,
 MIT) — see `THIRD_PARTY_NOTICES.md`.
 
-`plugin.yaml`: name `chroma`, version `2.9.1` (matching `VERSION`). The `chroma/` subdirectory
-of the repo root is the plugin package.
+Manifest: name `chroma`, submitted version **2.10.2**. `python
+scripts/check-package.py` requires `VERSION`, `chroma/plugin.yaml`,
+`chroma/dashboard/manifest.json` and both build stamps to agree at the pinned
+commit. The `chroma/` subdirectory of the repo root is the plugin package.
 
 ## Surfaces it registers
 
@@ -18,7 +20,7 @@ green:
 
 | Surface | Registration | Data |
 |:--|:--|:--|
-| Theme catalog | `THEMES_AREA` | one Desktop theme per skin (94); 188 gateway transports |
+| Theme catalog | `THEMES_AREA` | one Desktop theme per skin; the catalogue and transport counts come from `python scripts/regenerate.py`'s census, not a hard-coded number here |
 | Full-page picker | `ROUTES_AREA` | path `/chroma` |
 | Sidebar entry | `SIDEBAR_NAV_AREA` | path `/chroma` |
 | Command palette | `PALETTE_AREA` | command id `chroma.open` |
@@ -51,17 +53,37 @@ ThemeProvider handoff and the app-owned storage keys are still in the build.
 `/api/plugins/chroma/`. All responses are JSON, because JSON REST is the only
 channel the pane has back to the backend.
 
+Twenty routes, all JSON, mounted by the host at `/api/plugins/chroma/`
+(verify with `grep -n '^@router\.' chroma/dashboard/plugin_api.py`):
+
 | Route | Semantics |
 |:--|:--|
-| `GET /skins` | the owned catalog, each with its provenance record |
-| `POST /import` | writes a skin; refuses to clobber an existing one (409), refuses a name that collides with a core Desktop theme (409), accepts slug-only names |
-| `DELETE /skins/{name}` | moves the skin to a trash dir; refuses while the named skin is active |
-| `POST /skins/rename` | rewrites the skin file and its index entry; the UI repairs the gateway skin only under scope `everywhere` |
-| `GET /export?name=` | one skin → its own YAML file; no name → a bundle. YAML is byte-for-byte what the importer writes, so a round trip holds |
+| `GET /skins` | every owned skin with its provenance and both palettes, plus top-level YAML with no record, marked `unindexed`; index entries whose file vanished are marked `missing` |
+| `POST /import` | atomic write; slug-only names; 409 on a core Desktop theme name or an owned name that already exists; file is written before its index entry |
+| `DELETE /skins/{name}` | refuses the active skin (409); moves the file and its per-mode transports to `_trash/`, never unlinks; drops the index entry. An **unindexed** file needs `force=true` (otherwise 409 — no record means Chroma cannot tell its own file from a hand-written one). A stale record with no file is dropped and reports `deleted: false` |
+| `POST /skins/rename` | one lock over file, identity fields and index; 400 if unchanged, 404 if the file is gone, 409 if the target exists; a failed index write rolls back both halves; returns `wasActive` so the pane can repair the gateway name |
+| `GET /export?name=` | one owned skin as YAML; no name → a bundle of all indexed files plus the index and an `unreadable` list, so one bad file cannot block the rest. YAML is byte-for-byte what the importer writes |
+| `GET /schema` | the editor's source of truth: six role groups, ten skin keys, two fonts, twelve category ids and the caps — data, not a copy in the pane |
+| `GET /skins/{name}` | one owned skin's both palettes and typography; an unowned or unknown name is 404 |
+| `PUT /skins/{name}` | rewrite a USER skin from a skin-keyed palette (a separate writer from the importer); built-in names are refused with a helpful 409; the category lives on the index record, never in YAML |
+| `GET /overrides` | read-only list of override records so the pane can mark edited scenes |
+| `PUT /overrides/{scene}` | a RECORD, not a mutation of authored files; re-mints gateway transports from the effective palette, but a typography-only edit mints nothing; a failed mint rolls the record back |
+| `DELETE /overrides/{scene}` | drops one record and restores the authored transport skins; per-scene only |
+| `GET /categories` | the user's own categories plus the twelve built-in ids; an unreadable store reads as empty |
+| `POST /categories` | creates a user category; named 400/409 for an unsafe id, empty title, built-in id and duplicate id |
+| `DELETE /categories/{cat_id}` | deletes a record only; no skin file or index entry is touched, so skins fall back to their measured shelf; built-ins are refused |
+| `POST /skins/duplicate` | forks a scene's effective palette into a first-class skin; a taken name resolves to `<base>-2` … `<base>-50` **inside the index lock**, never a 409; a failed index write unlinks the new file and its transports so nothing is orphaned |
+| `GET /packs` | pack records with member counts and a `missing` list; an unreadable record is reported, not fatal |
+| `POST /packs/export` | gathers members' current palettes into one versioned bundle and writes the pack record |
+| `POST /packs/import` | `dryRun` classifies every skin `new` / `identical` / `collides` with the resolved name; confirm imports the whole bundle in one lock and rolls back a partial write |
+| `DELETE /packs/{slug}?withSkins=` | record only by default; `withSkins=true` trashes **owned** members through the same trash path and restores them if the index write fails |
+| `POST /trash/purge?retention_days=` | unlinks trashed files older than the retention (default `TRASH_RETENTION_DAYS = 30`); negative retention is a 400 |
 
-Route order is load-bearing: `POST /skins/rename` is declared above any
-path-parameter route, because FastAPI matches in registration order and
-`/skins/{name}` would otherwise swallow it.
+Route order is load-bearing only for static POST subpaths: `POST
+/skins/rename` stays above every `/skins/{name}` route so a future `POST
+/skins/{name}` cannot shadow it. `POST /skins/duplicate` is also a static
+literal; the dynamic `/skins/{name}` pair uses GET/PUT, so method matching keeps
+them distinct.
 
 ## Skin specification
 
@@ -89,23 +111,28 @@ refused BY NAME as iTerm2, rather than failing with a generic parse error.
 
 ## Storage keys
 
-The plugin writes two classes of localStorage key, and nothing else — **fourteen
-keys in all**:
+The renderer writes **ten `chroma-*` keys and nothing else** — through the
+host's `ctx.storage` (`hermes.plugin.chroma.*`) when it offers a synchronous
+store, with a `chroma-*` localStorage shim otherwise (`synchronousStore`,
+`storeRead`, `storeWrite` in `chroma/desktop/plugin.template.js`):
 
-- Its own seven `chroma-*` keys: `chroma-apply-scope-v1` (apply scope),
-  `chroma-card-shape-v1` (card shape), `chroma-card-size-v1` (card size),
-  `chroma-group-mode-v1` (grouping lens), `chroma-overrides-v1` (per-skin
-  overrides), `chroma-favorites-v1` (starred skins) and `chroma-packs-v1` (the
-  enabled theme packs).
-- The app's own seven appearance keys it mirrors so a contributed theme
-  survives a restart: `hermes-desktop-user-themes-v1`, `hermes-desktop-theme-v2`,
-  `hermes-desktop-mode-v1`, `hermes-desktop-profile-themes-v1`,
-  `hermes-desktop-profile-modes-v1`, and the `hermes-boot-background` /
-  `hermes-boot-color-scheme` boot hints (`chroma/desktop/plugin.template.js:69-73`).
-  Desktop reads this cache before plugins register, so the write cannot be
-  omitted.
+`chroma-imported-themes-v1` (Chroma's imported themes),
+`chroma-imported-seeded-v1` (one-shot seed marker),
+`chroma-overrides-v1` (boot mirror of the backend override store),
+`chroma-appearance-v1` (Chroma's own last-applied theme/mode per profile),
+`chroma-apply-scope-v1`, `chroma-card-shape-v1`, `chroma-card-size-v1`,
+`chroma-group-mode-v1`, `chroma-favorites-v1` and `chroma-packs-v1`.
 
-It never invents a new app-owned key — only keys the app itself already uses.
+**No `hermes-desktop-*` or `hermes-boot-*` key is written.** Since 2.10.0 the
+provider persists the active skin and paints the root tokens, native chrome and
+boot hints. Chroma only *reads* app-owned keys as a seed:
+`hermes-desktop-user-themes-v1` once, behind the seeded marker
+(`readLegacyAppThemes`, `readStoredThemes`), and `hermes-desktop-theme-v2`,
+`-mode-v1` and the per-profile keys as a fallback when Chroma has no saved
+value (`readAppearance`). The SDK-gap request is
+`NousResearch/hermes-agent#156281`. The only other host write is the gateway
+RPC `host.request('config.set', { key: 'skin', … })`. Full evidence:
+`docs/DISCLOSURE.md`.
 
 ## Non-goals
 
@@ -113,11 +140,11 @@ It never invents a new app-owned key — only keys the app itself already uses.
   their own.
 - Time-of-day automatic switching.
 - Owning the app's appearance state. Every difficult bug in this project came
-  from the plugin trying to own state the ThemeProvider owns. Chroma writes the
-  root theme attributes and custom properties the host's own provider writes,
-  and hands the switch to the provider through the SDK's `setTheme`/`setMode` —
-  it does not own that state, and it does not query or restyle the app's own
-  markup.
+  from the plugin trying to own state the ThemeProvider owns. Chroma hands the
+  switch to the provider through the SDK's `setTheme`/`setMode` (or
+  `requestTheme` outside React) and previews with `previewTheme` /
+  `clearThemePreview`. It writes no root token, native-chrome hook, boot hint
+  or app-owned storage key, and it does not query or restyle the app's markup.
 
 ## Acceptance
 

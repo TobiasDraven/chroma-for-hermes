@@ -65,7 +65,7 @@ let _pluginRegister = null
 const _publishedThemeNames = new Set()
 
 // Replaced with the real version at build time (scripts/regenerate.py).
-const BUILD_STAMP = '2.10.1'
+const BUILD_STAMP = '2.10.2'
 
 // The Python half is optional: the Desktop half applies and previews themes
 // with no backend at all. When it is absent every backend call throws this exact
@@ -480,6 +480,28 @@ function reRegisterSceneTheme(scene) {
   _pluginRegister({ id: `theme:${scene.name}`, area: THEMES_AREA, data: theme })
   _publishedThemeNames.add(scene.name)
   return true
+}
+
+/**
+ * Publish a scene that changed AFTER boot (save, reset, rename, backend row).
+ * register() only contributes the static catalogue, so a new name or a new
+ * palette is invisible to the host's provider until it is registered again.
+ * The live surface only needs repainting when this is the active scene; the
+ * registration is unconditional. Best-effort: the write that got us here has
+ * already succeeded, so a broken register hook cannot fail the user's action.
+ */
+function rehandoffScene(scene, name, profile, mode, api) {
+  if (!scene || !name) return false
+  try {
+    reRegisterSceneTheme(scene)
+    if (isSceneActive(profile, name)) {
+      const activeMode = activeModeForScene(profile, name) || mode
+      handThemeToProvider(name, activeMode, api)
+    }
+    return true
+  } catch (e) {
+    return false
+  }
 }
 
 /** The pane's scene for a name, preferring the live (owned/imported) copy. */
@@ -1320,6 +1342,34 @@ function forgetScene(name) {
   } catch (e) { }
 }
 
+/**
+ * Move a skin's pane-local mirrors to its new name after the backend renamed
+ * it. Without this the OLD card survives in IMPORTED_SKINS and the NEW name is
+ * never published to the host, so applying it is refused by the provider.
+ * Returns the new scene (if there was one) for re-registration and hand-off.
+ */
+function renameStoredScene(oldName, newName) {
+  if (!oldName || !newName) return null
+  const oldScene = knownSceneByName(oldName)
+  const stored = readStoredThemes()[oldName]
+  // forgetScene removes BOTH the in-memory card and the boot-store record.
+  forgetScene(oldName)
+  if (stored) {
+    persistTheme({
+      ...stored,
+      name: newName,
+      label: stored.label || newName,
+      themePickerSource: stored.themePickerSource || stored.source || 'owned'
+    })
+  }
+  if (oldScene) {
+    const next = { ...oldScene, name: newName, label: oldScene.label || newName }
+    if (!IMPORTED_SKINS.some(scene => scene && scene.name === newName)) IMPORTED_SKINS.push(next)
+    return next
+  }
+  return knownSceneByName(newName)
+}
+
 function persistTheme(theme) {
   // Provenance is stamped at the WRITER, not guessed at the reader. Only the
   // TweakCN parser sets `themePickerSource`; forks and the VS Code, Base16 and
@@ -1810,11 +1860,41 @@ function schemaMissingNotice() {
   }
 }
 
+/**
+ * Mirror a saved/forked scene into Chroma's boot store.
+ *
+ * register() reads this store synchronously, before the Python backend is
+ * mounted. A fork that lives only in IMPORTED_SKINS vanishes on restart: the
+ * persisted skin preference then names a theme nobody contributed and Desktop
+ * coerces it back to the default. Imports already persist through persistTheme;
+ * owned saves and forks must take the same door. Best-effort, like every boot
+ * write -- a refused cache must not fail a write that already landed.
+ */
+function persistOwnedScene(scene) {
+  if (!scene || !scene.name) return false
+  try {
+    return persistTheme({
+      name: scene.name,
+      label: scene.label || scene.name,
+      description: scene.description || 'Chroma skin',
+      colors: scene.lightColors || scene.colors || {},
+      darkColors: scene.darkColors || undefined,
+      typography: scene.typography || undefined,
+      themePickerSource: 'owned'
+    })
+  } catch (e) {
+    return false
+  }
+}
+
 /** After an in-place save the pane's own copy of the scene is stale — the file
  *  changed under it. Fold the written palettes back into the scene the gallery
  *  reads, so the card and a re-seeded editor show what was actually saved
  *  rather than the colours the skin had when the editor opened. The payload is
- *  the backend's own read-back (it may normalise), never the local draft. */
+ *  the backend's own read-back (it may normalise), never the local draft.
+ *  The merged scene is ALSO cached for boot: a save without this write is a
+ *  session-only edit, and the core escape hatch (fork, then edit) breaks on
+ *  the next Desktop start. */
 function foldSavedSkin(name, saved) {
   const pick = value => (value && typeof value === 'object' && Object.keys(value).length ? value : null)
   const light = saved ? pick(saved.light) : null
@@ -1839,6 +1919,7 @@ function foldSavedSkin(name, saved) {
   const index = IMPORTED_SKINS.findIndex(scene => scene && scene.name === name)
   if (index >= 0) {
     IMPORTED_SKINS[index] = merged(IMPORTED_SKINS[index])
+    persistOwnedScene(IMPORTED_SKINS[index])
     return
   }
   const scene = merged({
@@ -1856,6 +1937,7 @@ function foldSavedSkin(name, saved) {
     if (gateway.dark) scene.gatewayDarkName = gateway.dark
   }
   IMPORTED_SKINS.push(scene)
+  persistOwnedScene(scene)
 }
 
 // ---------------------------------------------------------------------------
@@ -2289,7 +2371,7 @@ function saveTextFile(filename, text) {
 /** Every provenance tag an imported theme may carry. Stored themes are only
  *  re-hydrated for a tag in this list, so a stray localStorage entry cannot
  *  become a phantom card. */
-const IMPORT_SOURCES = ['tweakcn', 'windows-terminal', 'base16', 'vscode', 'owned']
+const IMPORT_SOURCES = ['tweakcn', 'windows-terminal', 'base16', 'vscode', 'owned', 'local']
 
 let _importedLoaded = false
 function ensureImportedSkinsLoaded() {
@@ -3260,7 +3342,12 @@ function useModalA11y({ overlayRef, sheetRef, onClose }) {
     //    exact failure aria-modal was lying about.
     focusFirstIn(sheet)
     const onKey = event => {
-      if (!event) return
+      // A control that owns Escape (the editor's "Save as new" field) calls
+      // preventDefault+stopPropagation at the target. A bubble-phase listener
+      // then never runs; if something still forwards it, defaultPrevented is
+      // the second gate. A capture-phase listener closed the dialog BEFORE the
+      // field could cancel only its own prompt, discarding the whole draft.
+      if (!event || event.defaultPrevented) return
       if (event.key === 'Escape') {
         if (event.preventDefault) event.preventDefault()
         if (onClose) onClose()
@@ -3282,9 +3369,11 @@ function useModalA11y({ overlayRef, sheetRef, onClose }) {
         if (first.focus) first.focus()
       }
     }
-    if (doc && doc.addEventListener) doc.addEventListener('keydown', onKey, true)
+    // BUBBLE phase: the fork input's own Escape handler runs first and marks
+    // the event handled. Capture would close the whole dialog on the way down.
+    if (doc && doc.addEventListener) doc.addEventListener('keydown', onKey)
     return () => {
-      if (doc && doc.removeEventListener) doc.removeEventListener('keydown', onKey, true)
+      if (doc && doc.removeEventListener) doc.removeEventListener('keydown', onKey)
       // 3. Restore focus to the opener, if it is still in the document.
       if (opener && typeof opener.focus === 'function') {
         try { opener.focus() } catch (e) { }
@@ -3737,7 +3826,18 @@ function ThemeCardManageButtons({ scene, onDelete, onRename, onExport, onStartRe
   ]
 }
 
+/**
+ * A card whose skin file exists without a provenance record (or a purely local
+ * import) can only be deleted: rename/PUT/export/category all 404 at the
+ * backend. Keep this predicate next to the actions so every affordance asks
+ * the same question.
+ */
+function isUnindexedScene(scene) {
+  return !!(scene && (scene.unindexed || (scene.row && scene.row.unindexed) || scene.themePickerSource === 'local'))
+}
+
 function ThemeCardActions({ scene, managing, onDelete, onRename, onExport, categories, onSetCategory, containerRef }) {
+  const unindexed = isUnindexedScene(scene)
   const [renaming, setRenaming] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [draft, setDraft] = useState('')
@@ -3762,12 +3862,24 @@ function ThemeCardActions({ scene, managing, onDelete, onRename, onExport, categ
     ? jsx(ThemeCardRename, { scene, draft, setDraft, managing, onRename, onCancel: stopRenaming })
     : (confirming
       ? jsx(ThemeCardDeleteConfirm, { scene, managing, onDelete, onCancel: stopConfirming })
-      : jsx(ThemeCardManageButtons, { scene, onDelete, onRename, onExport, onStartRename: startRename, onStartConfirm: () => setConfirming(true), categories, currentCategory, onSetCategory, renameRef: renameButtonRef, deleteRef: deleteButtonRef }))
+      : (unindexed
+        ? jsx('button', {
+            key: 'force-delete',
+            type: 'button',
+            disabled: managing,
+            onClick: () => setConfirming(true),
+            title: 'Chroma has no record of this skin. Only Delete with confirmation can remove it.',
+            'aria-label': 'Delete ' + (scene.label || scene.name) + ' (unindexed)',
+            className: MANAGE_BUTTON_CLASS,
+            children: 'Delete'
+          })
+        : jsx(ThemeCardManageButtons, { scene, onDelete, onRename, onExport, onStartRename: startRename, onStartConfirm: () => setConfirming(true), categories, currentCategory, onSetCategory, renameRef: renameButtonRef, deleteRef: deleteButtonRef })))
   return jsxs('div', {
     ref: containerRef,
     role: 'toolbar',
     'aria-label': (scene.label || scene.name) + ' manage actions',
     className: MANAGE_ROW_CLASS,
+    ...(unindexed ? { 'data-unindexed': 'true' } : {}),
     children: body
   })
 }
@@ -4358,7 +4470,7 @@ function ModalShell({ title, subtitle, surface, onClose, children, idPrefix, ann
     'aria-labelledby': titleId,
     'aria-describedby': subtitle ? subtitleId : undefined,
     onClick: event => { if (event && event.target === event.currentTarget && onClose) onClose() },
-    onKeyDown: event => { if (event && event.key === 'Escape' && onClose) onClose() },
+    onKeyDown: event => { if (event && !event.defaultPrevented && event.key === 'Escape' && onClose) onClose() },
     children: [
       jsxs('div', {
         ref: sheetRef,
@@ -4588,11 +4700,14 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
   // PUT /overrides/{scene}. `showReset` is therefore an overridden BUILT-IN only —
   // a user skin has no authored palette to restore, so a Reset would do nothing.
   const showReset = overridden && !owned
-  const subtitle = owned
-    ? 'Your own skin: Save rewrites its file in place.'
-    : (overridden
-      ? 'Carries your override. Reset puts the shipped palette back.'
-      : 'Saving stores an override. The shipped catalogue is never rewritten.')
+  const unindexed = isUnindexedScene(scene)
+  const subtitle = unindexed
+    ? 'Chroma has no record of this skin. Only Delete (with confirmation) and Fork into a new skin will work.'
+    : (owned
+      ? 'Your own skin: Save rewrites its file in place.'
+      : (overridden
+        ? 'Carries your override. Reset puts the shipped palette back.'
+        : 'Saving stores an override. The shipped catalogue is never rewritten.'))
   // The live region rides the overlay as a SIBLING of the sheet: the body's five
   // zones are pinned, and a region inside the sheet would sit among them.
   const live = jsx('div', {
@@ -4617,7 +4732,7 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
     // Escape also closes at the document level (useModalA11y); this handler is the
     // same-behaviour fallback for a click order that never moves focus.
     onClick: event => { if (event && event.target === event.currentTarget && onClose) onClose() },
-    onKeyDown: event => { if (event && event.key === 'Escape' && onClose) onClose() },
+    onKeyDown: event => { if (event && !event.defaultPrevented && event.key === 'Escape' && onClose) onClose() },
     children: [jsxs('div', {
       ref: sheetRef,
       className: EDITOR_SHEET_CLASS,
@@ -4755,7 +4870,18 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
                       'aria-invalid': forkError ? 'true' : 'false',
                       title: forkError || 'The new skin\u2019s name (a slug)',
                       onChange: e => { setForkName(e && e.target ? e.target.value : ''); setForkError('') },
-                      onKeyDown: e => { if (e && e.key === 'Enter') submitFork(); if (e && e.key === 'Escape') cancelFork() },
+                      onKeyDown: e => {
+                        if (!e) return
+                        if (e.key === 'Enter') submitFork()
+                        if (e.key === 'Escape') {
+                          // This prompt owns Escape: stop it BEFORE the modal's
+                          // document/overlay handlers can close the dialog and
+                          // throw away the unsaved colour draft behind it.
+                          if (e.preventDefault) e.preventDefault()
+                          if (e.stopPropagation) e.stopPropagation()
+                          cancelFork()
+                        }
+                      },
                       className: 'min-w-0 w-32 rounded border border-(--ui-stroke-secondary) px-1 py-0.5 font-mono text-[0.625rem]'
                         + (forkError ? '' : ' bg-(--ui-bg-secondary)'),
                       // The error border colour is inline, not a host utility.
@@ -4897,6 +5023,11 @@ function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, on
   const manageRef = useRef(null)
   const name = scene.label || scene.name
   const support = scene.modeSupport === 'dynamic' ? mode + ' variant' : scene.modeSupport + ' only'
+  // An unindexed/orphan card has no provenance record: PUT /skins, rename,
+  // export and category all 404. The manage row offers Delete only; the edit
+  // gear must not invite a save that can only fail. Fork stays: it writes a
+  // fresh, properly indexed skin.
+  const unindexed = isUnindexedScene(scene)
   const onRove = event => {
     if (!event) return
     const key = event.key
@@ -4967,7 +5098,7 @@ function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, on
   // The star rides alone on the LEFT of the row; the manage actions stay
   // together on the right, so the row reads as one shelf rather than a scatter.
   const manageActions = []
-  if (typeof onEdit === 'function') manageActions.push(jsx(ThemeCardEditGear, { scene, onEdit }))
+  if (typeof onEdit === 'function' && !unindexed) manageActions.push(jsx(ThemeCardEditGear, { scene, onEdit }))
   if (typeof onDuplicate === 'function') manageActions.push(jsx(ThemeCardDuplicate, { scene, onDuplicate }))
   const rowChildren = []
   if (typeof onToggleFavorite === 'function') {
@@ -5026,7 +5157,11 @@ function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, on
   if (!owned) return withRove(stacked)
   // Theme Packs badge (§9): 'core' for core members; pack id otherwise. Text only (not colour-only) per plan.
   const packId = scene && scene.pack ? scene.pack : (scene && scene.name ? 'core' : 'core')
-  const badgeText = packId === 'core' ? 'core' : (packId || 'core')
+  // A local-only import is not in the backend: say so on the card, next to its
+  // one supported action (Delete), instead of silently offering no management.
+  const badgeText = scene.themePickerSource === 'local'
+    ? 'local only'
+    : (packId === 'core' ? 'core' : (packId || 'core'))
   return withRove(jsxs('div', { className: 'flex w-full flex-col', children: [
     stacked,
     jsxs('div', { className: 'mt-1 flex items-center gap-1', children: [
@@ -5491,20 +5626,33 @@ function ThemePicker() {
     }
     setManaging(name)
     try {
-      // A card drawn from an UNINDEXED backend row can still be deleted, but only
-      // with the explicit force the backend asks for: it cannot prove it wrote
-      // that file. The confirm dialog says as much before this runs.
+      // A purely local import has no skin file for the backend to delete. Its
+      // only record is ours, so forgetScene removes both the card and the boot
+      // entry and no 404-producing DELETE is attempted.
       const row = owned && owned[name]
-      const result = await deleteOwnedSkin(name, active, !!(row && row.unindexed))
+      const scene = allSkins.find(item => item && item.name === name) || knownSceneByName(name)
+      const localOnly = !!(scene && (scene.themePickerSource === 'local' || scene.localOnly)) || !!(row && row.source === 'local')
+      let result = null
+      if (localOnly) {
+        writeOverrideMirror(name, null)
+      } else {
+        // A card drawn from an UNINDEXED backend row can still be deleted, but
+        // only with the explicit force the backend asks for: it cannot prove it
+        // wrote that file. The confirm dialog says as much before this runs.
+        result = await deleteOwnedSkin(name, active, !!(row && row.unindexed))
+      }
       haptic('tap')
-      // The backend half is gone; drop the pane's own copies so the card actually
-      // leaves the list instead of lingering as a scene with no manage actions.
+      // The backend half is gone (or never existed); drop the pane's own copies
+      // so the card actually leaves the list instead of lingering as a scene
+      // with no manage actions.
       forgetScene(name)
       await refreshOwned()
       setImportedTick(n => n + 1)
       host.notify({
         kind: 'info',
-        message: result && result.deleted ? 'Deleted ' + name + ' (recoverable from the Chroma trash)' : 'Removed the record for ' + name
+        message: localOnly
+          ? 'Removed local-only import ' + name + ' from this Desktop'
+          : (result && result.deleted ? 'Deleted ' + name + ' (recoverable from the Chroma trash)' : 'Removed the record for ' + name)
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -5513,20 +5661,40 @@ function ThemePicker() {
     }
   }
 
-  const renameSkin = async (name, next) => {
-    const target = (next || '').trim().toLowerCase()
-    if (!target || target === name || managing) return
+  const renameSkin = async (name, target) => {
+    const to = (target || '').trim().toLowerCase()
+    if (!to || to === name || managing) return
+    if (isUnindexedScene(allSkins.find(item => item && item.name === name) || null)) {
+      host.notify({ kind: 'error', message: 'Rename failed: Chroma has no record of this skin. Fork it into a new skin instead.' })
+      return
+    }
     setManaging(name)
     try {
-      const result = await renameOwnedSkin(name, target, active)
+      const result = await renameOwnedSkin(name, to, active)
+      const newName = (result && result.to) || to
+      const wasActive = !!(result && result.wasActive) || isSceneActive(profile, name)
+      const previousMode = activeModeForScene(profile, name) || mode
+      // The backend moved the file; the pane's mirrors must move with it.
+      // forgetScene (inside renameStoredScene) drops the old-name card AND its
+      // boot-store record; the new record is persisted before re-registering.
+      const moved = renameStoredScene(name, newName)
+      // An override of the old name must not resurface as a phantom edit on a
+      // different skin. Carry it to the new name when the backend did not.
+      try {
+        if (overrides[name]) writeOverrideMirror(newName, overrides[name])
+        writeOverrideMirror(name, null)
+      } catch (e) { }
+      if (moved) rehandoffScene(moved, newName, profile, previousMode, desktopTheme)
       // Renaming the ACTIVE skin leaves the gateway holding a name that no longer
-      // resolves. Under 'everywhere' we repair it by broadcasting the new name.
-      // Under a local scope we must NOT broadcast -- that would overwrite another
-      // machine's choice -- so we say how to repair it rather than leave the CLI
-      // silently on a dead name.
-      if (result && result.wasActive) {
+      // resolves. Repair our record and the live provider here (not on a reload).
+      // Broadcast only under 'everywhere'; a local scope must not overwrite
+      // another machine's choice.
+      if (wasActive) {
+        persistAppearance(newName, previousMode, profile)
+        setActive(newName)
+        handThemeToProvider(newName, previousMode, desktopTheme)
         if (readApplyScope(profile) === APPLY_SCOPE_EVERYWHERE) {
-          try { await host.request('config.set', { key: 'skin', value: result.to }) } catch (e) { }
+          try { await host.request('config.set', { key: 'skin', value: newName }) } catch (e) { }
         } else {
           host.notify({
             kind: 'info',
@@ -5537,7 +5705,7 @@ function ThemePicker() {
       haptic('tap')
       await refreshOwned()
       setImportedTick(n => n + 1)
-      host.notify({ kind: 'info', message: 'Renamed to ' + target })
+      host.notify({ kind: 'info', message: 'Renamed to ' + newName })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Rename failed: ' + (e && e.message ? e.message : e) })
     } finally {
@@ -5671,8 +5839,6 @@ function ThemePicker() {
   const filtered = useMemo(() => {
     const ql = q.trim().toLowerCase()
     return allSkins.filter(s => {
-      // Plain concatenation, not a template literal: the catalog security scan
-      // reads `${...}` as inline shell execution and flags it.
       const haystack = (s.name + ' ' + (s.label || '') + ' ' + (s.description || '')).toLowerCase()
       if (ql && !haystack.includes(ql)) return false
       return true
@@ -5718,8 +5884,14 @@ function ThemePicker() {
 
   const onApply = scene => {
     // Committing a theme while a preview is armed would leave the revert timer
-    // to fire against the theme the user just chose.
+    // to fire against the theme the user just chose. The preview is a HOST-SIDE
+    // overlay, not just our countdown: tell the provider to drop it before the
+    // apply, or the committed skin can be repainted over by the stale preview.
     if (previewTimer.current) { clearTimeout(previewTimer.current); previewTimer.current = null }
+    try {
+      const api = themeApiRef.current
+      if (api && typeof api.clearThemePreview === 'function') api.clearThemePreview()
+    } catch (e) { }
     setPreview(null)
     const nextMode = scene.modeSupport === 'dynamic' ? mode : scene.modeSupport
     setApplying(scene.name)
@@ -5736,12 +5908,34 @@ function ThemePicker() {
     setMode(next)
     // The effective scene, so switching mode keeps an override in play (§17.1).
     const scene = applyOverride(allSkins.find(item => item.name === active) || null, overrides)
-    if (!scene) return
-    // applyScene answers false when Desktop refused the switch. Leaving the
-    // toggle flipped would show a polarity the surface is not in.
-    Promise.resolve(applyScene(scene, next, setActive, desktopTheme)).then(ok => {
-      if (!ok) setMode(previous)
-    })
+    if (!scene) {
+      // Native themes (nous, github, catppuccin, ...) are deliberately NOT in
+      // the embedded catalogue: there is no Chroma scene to apply, but Desktop
+      // still owns their polarity. Hand the mode straight to the provider and
+      // remember it in Chroma's own appearance record, so a restart keeps it.
+      try {
+        if (desktopTheme && typeof desktopTheme.setMode === 'function') desktopTheme.setMode(next)
+      } catch (e) {
+        setMode(previous)
+        host.notify({ kind: 'error', message: 'Mode switch failed: ' + (e && e.message ? e.message : e) })
+        return
+      }
+      persistAppearance(active || (desktopTheme && desktopTheme.themeName) || 'nous', next, profile)
+      return
+    }
+    // applyScene resolves on the GATEWAY sync, which reports false for a local
+    // scope or a gateway-less Desktop even when Desktop accepted the hand-off.
+    // Track the actual setActive call (only made once the provider accepted the
+    // scene) instead of treating that false as a refused mode switch.
+    let hostApplied = false
+    const markApplied = name => { hostApplied = true; setActive(name) }
+    try {
+      Promise.resolve(applyScene(scene, next, markApplied, desktopTheme)).then(ok => {
+        if (!ok && !hostApplied) setMode(previous)
+      })
+    } catch (e) {
+      setMode(previous)
+    }
   }
 
   // --- the editor's write path (§17) -----------------------------------------
@@ -5782,16 +5976,7 @@ function ThemePicker() {
         // then refused it, letting the persisted theme repaint over the pick.
         // Best-effort: a registration failure must not fail a save that already
         // landed on disk.
-        try {
-          const savedScene = knownSceneByName(name)
-          if (savedScene) {
-            reRegisterSceneTheme(savedScene)
-            if (isSceneActive(profile, name)) {
-              const activeMode = activeModeForScene(profile, name)
-              handThemeToProvider(name, activeMode, desktopTheme)
-            }
-          }
-        } catch (e) { }
+        rehandoffScene(knownSceneByName(name), name, profile, mode, desktopTheme)
         setImportedTick(n => n + 1)
         setEditorEpoch(n => n + 1)
         haptic('tap')
@@ -5818,20 +6003,16 @@ function ThemePicker() {
       // Desktop's own boot cache gets the resolved theme so the selected skin
       // already carries the edit before the plugin runs.
       writeOverrideMirror(name, effectiveOverride)
-      const authoredScene = SKINS.find(scene => scene.name === name)
+      // Imported skins are editable too: resolve from the pane's FULL scene
+      // list (SKINS + IMPORTED_SKINS), not the shipped catalogue alone. With
+      // SKINS.find an imported skin's save repainted the card but not the live
+      // surface -- the whole block below was skipped.
+      const authoredScene = knownSceneByName(name)
       if (authoredScene) {
         const resolvedScene = applyOverride(authoredScene, { [name]: effectiveOverride })
-        const resolved = sceneToDesktopTheme(resolvedScene)
-        // A colour or font edit of a built-in must reach the live registry too,
-        // for the same reason an owned save does. Best-effort: the write above
-        // already succeeded.
-        try {
-          reRegisterSceneTheme(resolvedScene)
-          if (isSceneActive(profile, name)) {
-            const activeMode = activeModeForScene(profile, name)
-            handThemeToProvider(name, activeMode, desktopTheme)
-          }
-        } catch (e) { }
+        // A colour or font edit must reach the live registry too, for the same
+        // reason an owned save does. Best-effort: the write already succeeded.
+        rehandoffScene(resolvedScene, name, profile, mode, desktopTheme)
       }
       haptic('tap')
       host.notify({
@@ -5869,9 +6050,11 @@ function ThemePicker() {
       // Clear the boot mirror with the backend, so the next start resolves the
       // shipped palette rather than the edit just withdrawn.
       writeOverrideMirror(name, null)
-      // The boot mirror is cleared above; the next start resolves the shipped
-      // palette. Nothing else needs minting -- the provider paints from the
-      // contribution register() publishes at boot.
+      // The mirror is cleared, but the LIVE surface still holds the overridden
+      // palette handed off at save time. Re-publish the authored (unoverridden)
+      // scene and re-hand it off so Reset repaints immediately, not at next
+      // boot. knownSceneByName covers imported skins as well as built-ins.
+      rehandoffScene(knownSceneByName(name), name, profile, mode, desktopTheme)
       // The fields are seeded from the effective palette, so they have to be
       // re-seeded: the modal is keyed by this epoch and remounts.
       setEditorEpoch(n => n + 1)
@@ -5900,9 +6083,10 @@ function ThemePicker() {
     try { setOwned(await listOwnedSkins()) } catch (e) { }
     setImportedTick(n => n + 1)
     // A fork exists for this session from the moment it is written. Publish its
-    // theme and cache it for boot even before the user applies it; otherwise the
+    // theme here; foldSavedSkin above already cached the resolved scene for
+    // boot, so the fork is also there at the next start. Without both halves the
     // first apply has no registration to hand off to and the provider repaints
-    // the previous (usually light) theme. Best-effort, like every boot write.
+    // the previous skin. Best-effort, like every boot write.
     try {
       const madeScene = knownSceneByName(name)
       if (madeScene) {
@@ -6183,7 +6367,6 @@ function ThemePicker() {
   const groups = groupCards(visibleSkins, overrides, groupMode, categories)
   // The pack chips are built from the catalogue, so a new pack appears by itself.
   const packIds = Array.from(new Set(SKINS.map(scene => scene && scene.pack).filter(p => p && p !== 'core')))
-  const packTitle = (id) => PACK_TITLES[id] || (id.charAt(0).toUpperCase() + id.slice(1))
   const packTotals = {}
   for (const scene of SKINS) {
     const id = (scene && scene.pack) || 'core'
@@ -6549,10 +6732,12 @@ function ThemePicker() {
                               active,
                               applying,
                               onApply,
-                              // Only skins Chroma owns can be managed. The catalog
-                              // scenes ship with the plugin and the backend
-                              // refuses anything without a provenance record.
-                              owned: !!owned[scene.name],
+                              // Only skins Chroma owns can be managed. A local-only
+                              // import has no backend row, but it still needs a
+                              // card with a Delete action: the pane owns that
+                              // record and can remove it itself. The card's
+                              // `unindexed` marker hides every 404-ing action.
+                              owned: !!owned[scene.name] || (scene.themePickerSource === 'local' && !owned[scene.name]),
                               managing: managing === scene.name,
                               onDelete: removeSkin,
                               onRename: renameSkin,

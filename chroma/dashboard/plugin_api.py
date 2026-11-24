@@ -227,6 +227,83 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _restore_moved_files(moves: list[tuple[Path, Path]]) -> str:
+    """Undo a journal of ``(original, current)`` moves, newest first.
+
+    A multi-file operation (rename, trash, pack delete) fails part-way through:
+    the first file has already moved when the second one is refused. Restoring
+    every move in reverse is what keeps the disk and the index in sync after a
+    500. Problems are reported in the returned note instead of replacing the
+    exception that caused the rollback — never hide the original failure.
+    """
+    notes: list[str] = []
+    for source, current in reversed(moves):
+        if not current.is_file():
+            continue
+        if source.exists():
+            notes.append(f"{source.name} already exists; kept {current.name}")
+            continue
+        try:
+            os.replace(current, source)
+        except OSError as exc:
+            notes.append(f"could not restore {current.name}: {exc}")
+    return "; ".join(notes)
+
+
+def _companion_transport_names(
+    name: str, record: dict[str, Any] | None = None, skins_dir: Path | None = None
+) -> list[str]:
+    """Names of `<name>`'s on-disk mode transports, plus any gateway alias the
+    index records for it. Only files that exist are returned: a stale gateway
+    entry must not make a delete or a listing guess at a file that is gone."""
+    directory = skins_dir or _skins_dir()
+    names = {
+        f"{name}-{mode}"
+        for mode in ("light", "dark")
+        if (directory / f"{name}-{mode}.yaml").is_file()
+    }
+    gateway = (record or {}).get("gateway")
+    if isinstance(gateway, dict):
+        for value in gateway.values():
+            if isinstance(value, str) and value and value != name:
+                if (directory / f"{value}.yaml").is_file():
+                    names.add(value)
+    return sorted(names)
+
+
+def _trash_skin_group(
+    name: str, stamp: str, record: dict[str, Any] | None = None
+) -> list[tuple[Path, Path]]:
+    """Move a skin and its companion transports into the recoverable trash.
+
+    The group is one journal: if ANY move fails, all moves already made are
+    restored before the 500 is raised, so the caller's index entry still
+    describes files that exist. A failed transport trash is never silently
+    swallowed — a half-deleted skin is worse than a loud error.
+    """
+    directory = _skins_dir()
+    trash = _trash_dir()
+    targets = [directory / f"{name}.yaml"]
+    targets.extend(
+        directory / f"{transport}.yaml"
+        for transport in _companion_transport_names(name, record, directory)
+    )
+    moves: list[tuple[Path, Path]] = []
+    current = targets[0]
+    try:
+        for current in targets:
+            if not current.is_file():
+                continue
+            destination = trash / f"{current.stem}-{stamp}.yaml"
+            os.replace(current, destination)
+            moves.append((current, destination))
+    except OSError as exc:
+        note = _restore_moved_files(moves)
+        detail = f"could not move {current.name} to the trash: {exc}"
+        raise HTTPException(500, f"{detail}; {note}" if note else detail) from exc
+    return moves
+
+
 def _read_index() -> dict[str, Any]:
     """Return the provenance index for READ-ONLY use, or an empty one if it is
     missing or corrupt.
@@ -835,14 +912,21 @@ def _rewrite_skin_name(path: Path, old_name: str, new_name: str) -> None:
     _atomic_write_text(path, text)
 
 
-def _rollback_rename(src: Path, dst: Path, original_text: str) -> str:
-    """Undo a rename: the original BYTES at the original PATH.
+def _rollback_rename(
+    src: Path, dst: Path, original_text: str, moves: list[tuple[Path, Path]] | None = None
+) -> str:
+    """Undo a rename: the original BYTES at the original PATH, for every file.
 
-    Both halves, because the engine needs both: `list_skins` keys a skin by the
-    `name:` field INSIDE the file, while `load_skin` opens `<skins>/<name>.yaml`.
-    A file left at the old path with the new name inside it is listed under a
-    name it cannot be loaded by — the CLI then paints the default palette
-    instead of the user's theme, and says nothing about it.
+    Both halves matter for the main file, because the engine needs both:
+    `list_skins` keys a skin by the `name:` field INSIDE the file, while
+    `load_skin` opens `<skins>/<name>.yaml`. A file left at the old path with
+    the new name inside it is listed under a name it cannot be loaded by —
+    the CLI then paints the default palette instead of the user's theme.
+
+    The same applies to the `-light`/`-dark` transports moved before the
+    failure: they are journaled too and are restored in reverse order. Without
+    that, an index-write failure leaves the index pointing at transports under
+    the old name while the files sit under the new one.
 
     Two orders, chosen by what is actually on disk:
 
@@ -852,36 +936,48 @@ def _rollback_rename(src: Path, dst: Path, original_text: str) -> str:
       original bytes back at `src` FIRST, and only then drop the renamed copy.
       If that write fails there is no room for it, and `dst` is left alone —
       a self-consistent skin whose `name:` matches its filename, which is the
-      best state a full disk can leave behind. Deleting `dst` there would be
-      the one thing that loses the user's theme.
+      best state a full disk can leave behind.
 
-    Returns a note describing what is actually on disk; "" means the rollback
-    was complete."""
+    Returns a note describing what is actually on disk; "" means every move
+    was undone.
+    """
+    notes: list[str] = []
     try:
         current: str | None = dst.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as exc:
+        notes.append(f"could not read {dst.name} ({exc})")
         current = None
 
-    if current is not None and current == original_text:
-        # Still the original bytes: one move restores the path AND the content.
+    if current == original_text and not src.exists():
         try:
             os.replace(dst, src)
-            return ""
         except OSError as exc:
-            return f"the skin could not be put back ({exc}); it is still at {dst}"
+            notes.append(f"the skin could not be put back ({exc}); it is still at {dst}")
+    elif not src.exists():
+        try:
+            _atomic_write_text(src, original_text)
+            _unlink_quietly(dst)
+        except OSError as exc:
+            notes.append(
+                f"the skin could not be restored to {src} ({exc}); it is still at {dst} "
+                f"under its new name '{dst.stem}'"
+            )
+    else:
+        notes.append(f"{src.name} already exists; {dst.name} was left untouched")
 
-    try:
-        _atomic_write_text(src, original_text)
-    except OSError as exc:
-        return (
-            f"the skin could not be restored to {src} ({exc}); it is still at {dst} "
-            f"under its new name '{dst.stem}'"
-        )
-    # `src` now holds a full copy of the skin, so the renamed copy may go.
-    # `dst` did not exist before this call (a 409 refuses that), so this
-    # removes a file this call created — never one the user had.
-    _unlink_quietly(dst)
-    return ""
+    for source, destination in reversed(moves or []):
+        if source == src or destination == dst:  # the main file is handled above
+            continue
+        if not destination.is_file():
+            continue
+        if source.exists():
+            notes.append(f"{source.name} already exists; kept {destination.name}")
+            continue
+        try:
+            os.replace(destination, source)
+        except OSError as exc:
+            notes.append(f"could not restore {destination.name}: {exc}")
+    return "; ".join(notes)
 
 
 @router.delete("/skins/{name}")
@@ -921,12 +1017,28 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
             raise HTTPException(409, f"'{clean}' is the active skin; switch to another theme first")
 
         if not target.is_file():
-            # The index remembers a skin whose file is gone. Drop the record so the
-            # picker stops offering it, and say so rather than reporting a delete
-            # that removed nothing.
+            # The index remembers a skin whose file is gone. Sweep any mode
+            # transports that outlived their owner, then drop the record so
+            # the picker stops offering a skin — and fake orphans — that do
+            # not exist. A failed sweep leaves the record intact.
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            moves = _trash_skin_group(clean, stamp, record) if record else []
             index.pop(clean, None)
-            _write_index_or_500(index)
-            return {"ok": True, "name": clean, "deleted": False, "note": "the file was already gone; the record is removed"}
+            try:
+                _write_index(index)
+            except OSError as exc:
+                note = _restore_moved_files(moves)
+                raise HTTPException(
+                    500,
+                    f"the vanished skin's record could not be removed: {exc}; "
+                    f"{note or 'the files were restored'}",
+                ) from exc
+            _invalidate_owned_pairs_cache()
+            return {
+                "ok": True, "name": clean, "deleted": False,
+                "note": "the file was already gone; the record is removed",
+                "trashedTransports": len(moves),
+            }
 
         if not record:
             # An UNINDEXED skin: its file exists but its provenance record did not
@@ -943,46 +1055,42 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
                 )
             # Trash the file exactly as an owned delete would, and leave the index
             # alone — there is no record to pop, and writing one would claim an
-            # ownership we do not have.
+            # ownership we do not have. Its `<name>-light`/`-dark` companions are
+            # derived from this file, so they go with it: leaving them behind
+            # would list two fake orphans where one skin was deleted.
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-            trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
-            try:
-                os.replace(target, trashed)
-            except OSError as exc:
-                raise HTTPException(
-                    500, f"could not move the skin to the trash ({trashed.name}): {exc}"
-                ) from exc
+            moves = _trash_skin_group(clean, stamp)
+            _invalidate_owned_pairs_cache()
 
-            logger.info("trashed unindexed skin %s -> %s", target, trashed)
+            logger.info("trashed unindexed skin %s -> %s", target, moves[0][1] if moves else "")
             return {
                 "ok": True,
                 "name": clean,
                 "deleted": True,
                 "unindexed": True,
                 "forced": bool(force),
-                "trashed": str(trashed),
+                "trashed": str(_trash_dir() / f"{clean}-{stamp}.yaml"),
+                "trashedTransports": max(0, len(moves) - 1),
                 "label": clean,
             }
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-        trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
-        try:
-            os.replace(target, trashed)
-        except OSError as exc:
-            raise HTTPException(
-                500, f"could not move the skin to the trash ({trashed.name}): {exc}"
-            ) from exc
-        for mode in ("light", "dark"):
-            p = skins_dir / f"{clean}-{mode}.yaml"
-            if p.is_file():
-                try:
-                    os.replace(p, _trash_dir() / f"{clean}-{mode}-{stamp}.yaml")
-                except OSError:
-                    pass
-
+        # One journal for the skin and its derived transports: a locked
+        # transport rolls the whole delete back instead of half-deleting a skin.
+        moves = _trash_skin_group(clean, stamp, record)
         index.pop(clean, None)
-        _write_index_or_500(index)
+        try:
+            _write_index(index)
+        except OSError as exc:
+            note = _restore_moved_files(moves)
+            raise HTTPException(
+                500,
+                "the skin was moved to the trash but the provenance index "
+                f"could not be updated: {exc}; {note or 'the files were restored'}",
+            ) from exc
+        _invalidate_owned_pairs_cache()
 
+    trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
     logger.info("trashed skin %s -> %s", target, trashed)
     return {"ok": True, "name": clean, "deleted": True, "trashed": str(trashed), "label": record.get("label") or clean}
 
@@ -1033,25 +1141,44 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
         # here, before anything moves, rather than crashing the endpoint.
         original_text = _read_skin_text(src)
 
-        # Move first, then the identity fields, then the index: the skin file is
-        # what the engine reads, so it must never point at a file that is not there.
+        # Move first, then the identity fields, then the index. Every move goes
+        # into one journal: a failure anywhere rolls the whole rename back.
+        moves: list[tuple[Path, Path]] = []
         try:
             os.replace(src, dst)
-            for mode in ("light", "dark"):
-                sp = skins_dir / f"{source}-{mode}.yaml"
-                dp = skins_dir / f"{target}-{mode}.yaml"
-                if sp.is_file():
-                    os.replace(sp, dp)
+            moves.append((src, dst))
         except OSError as exc:
             raise HTTPException(500, f"could not move the skin file to {dst}: {exc}") from exc
+        for mode in ("light", "dark"):
+            sp = skins_dir / f"{source}-{mode}.yaml"
+            dp = skins_dir / f"{target}-{mode}.yaml"
+            if not sp.is_file():
+                continue
+            if dp.exists():
+                note = _rollback_rename(src, dst, original_text, moves)
+                raise HTTPException(
+                    500,
+                    f"could not move {sp.name} to {dp.name}: a transport already exists at "
+                    f"{dp}; {note or 'the rename was rolled back'}",
+                )
+            try:
+                os.replace(sp, dp)
+            except OSError as exc:
+                note = _rollback_rename(src, dst, original_text, moves)
+                raise HTTPException(
+                    500,
+                    f"could not move {sp.name} to {dp.name}: {exc}; "
+                    f"{note or 'the rename was rolled back'}",
+                ) from exc
+            moves.append((sp, dp))
 
         try:
             _rewrite_skin_name(dst, source, target)
         except (OSError, UnicodeDecodeError) as exc:
             # A half-renamed skin is worse than no rename. The rewrite is atomic,
             # so `dst` still holds the ORIGINAL bytes here: the rollback puts
-            # both halves back.
-            note = _rollback_rename(src, dst, original_text)
+            # both halves back, along with the transports.
+            note = _rollback_rename(src, dst, original_text, moves)
             raise HTTPException(
                 500,
                 f"could not rewrite the renamed skin {dst}: {exc}; "
@@ -1065,15 +1192,21 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
         # description does. `or` alone would keep the old truthy string, and then
         # GET /skins would name a skin that no longer exists.
         updated["label"] = label.replace(source, target)
+        # The gateway names are part of the index too. Leaving them at the old
+        # name points the pane at transports that no longer exist on disk.
+        gateway = _derive_gateway(target, skins_dir)
+        if gateway:
+            updated["gateway"] = gateway
+        else:
+            updated.pop("gateway", None)
         index[target] = updated
         try:
             _write_index(index)
         except OSError as exc:
             # Put the file back under its old name AND with its old bytes: a
             # rename the index never learned about is a skin the picker can
-            # neither show nor delete, and a skin whose `name:` no longer
-            # matches its filename is one the CLI cannot load.
-            note = _rollback_rename(src, dst, original_text)
+            # neither show nor delete. The transports move back with it.
+            note = _rollback_rename(src, dst, original_text, moves)
             rolled = (
                 "the rename was rolled back"
                 if not note
@@ -1084,6 +1217,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
                 f"the skin was moved but the provenance index could not be updated "
                 f"({exc}); {rolled}. Fix free space or permissions and retry.",
             ) from exc
+        _invalidate_owned_pairs_cache()
 
     was_active = (req.active or "").strip().lower() == source
     logger.info("renamed skin %s -> %s (wasActive=%s)", source, target, was_active)
@@ -2337,11 +2471,24 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
         if typography:
             data["typography"] = typography
 
+        # A fork is three files and one index entry: one transaction. The
+        # journal records each file as it lands, so a failure while minting the
+        # SECOND transport still removes the first one and the main skin.
+        created: list[Path] = []
         try:
             _atomic_write_text(target, _dump_skin_yaml(data))
-            _mint_owned_pair(to, light if light else {}, dark if dark else {}, label or to)
-        except OSError as exc:
-            raise HTTPException(500, f"could not write the skin file {target.name}: {exc}") from exc
+            created.append(target)
+            _mint_owned_pair(to, light if light else {}, dark if dark else {}, label or to, created=created)
+        except Exception as exc:
+            for path in reversed(created):
+                _unlink_quietly(path)
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(
+                500,
+                f"could not write the skin files for {target.name}: {exc}; "
+                f"rolled back {len(created)} file(s)",
+            ) from exc
 
         index[to] = _new_owned_record(
             index,
@@ -2361,16 +2508,16 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
         except OSError as exc:
             # A file with no provenance is a skin the picker can never manage —
             # and its per-mode transports would be counted as skins of their own
-            # on the next listing, so they go back too.
-            _unlink_quietly(target)
-            for mode in ("light", "dark"):
-                _unlink_quietly(_skins_dir() / f"{to}-{mode}.yaml")
+            # on the next listing, so exactly the files this call made go back.
+            for path in reversed(created):
+                _unlink_quietly(path)
             raise HTTPException(
                 500,
                 f"the skin file was written but the provenance index could not be "
                 f"updated ({exc}); the file was rolled back, so nothing is orphaned. "
                 f"Fix free space or permissions and retry.",
             ) from exc
+        _invalidate_owned_pairs_cache()
 
     logger.info("duplicated a palette into skin %s", target)
     return {"ok": True, "name": to, "path": str(target), "renamed": renamed}
@@ -2405,6 +2552,18 @@ def _derived_transport_names() -> set[str]:
         gateway = (record or {}).get("gateway") if isinstance(record, dict) else None
         if isinstance(gateway, dict):
             names.update(str(v) for v in gateway.values() if v)
+    # An unindexed skin's transports are derived too: when its index record is
+    # lost, the gateway map can no longer tell us the names. A `-light`/`-dark`
+    # file whose owner `<base>.yaml` is on disk is still a projection of that
+    # owner, never a second skin to list, count or fork.
+    try:
+        for candidate in _skins_dir().glob("*.yaml"):
+            if candidate.stem.endswith(("-light", "-dark")):
+                owner = candidate.stem.rsplit("-", 1)[0]
+                if (candidate.parent / f"{owner}.yaml").is_file():
+                    names.add(candidate.stem)
+    except OSError as exc:  # a failed scan must not take the listing down
+        logger.warning("chroma: could not scan derived transports: %s", exc)
     return names
 
 
@@ -2477,13 +2636,23 @@ def _skin_palettes(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     )
 
 
-def _mint_owned_pair(name: str, light: dict[str, str], dark: dict[str, str], label: str = "") -> None:
+def _mint_owned_pair(
+    name: str,
+    light: dict[str, str],
+    dark: dict[str, str],
+    label: str = "",
+    created: list[Path] | None = None,
+) -> None:
     """Write the per-mode gateway transports for an owned skin.
 
     Each transport is a single-mode skin (`colors` = that mode's palette) so the
     Desktop's converter, which reads only `colors`, paints the right palette in
     every mode. Only modes actually present are minted; an empty palette deletes
     any stale transport instead of leaving an orphan.
+
+    ``created`` is the caller's rollback journal: each file this call writes is
+    appended as it lands, so a failure on the SECOND transport can still remove
+    the FIRST one. Without it the caller can only guess which files are its own.
     """
     skins_dir = _skins_dir()
     pairs = (("light", light), ("dark", dark))
@@ -2491,7 +2660,14 @@ def _mint_owned_pair(name: str, light: dict[str, str], dark: dict[str, str], lab
         target = skins_dir / f"{name}-{mode}.yaml"
         if palette:
             data = {"name": f"{name}-{mode}", "description": label or name, "colors": palette}
-            _atomic_write_text(target, _dump_skin_yaml(data))
+            try:
+                _atomic_write_text(target, _dump_skin_yaml(data))
+            except OSError as exc:
+                # Name the file that actually failed: a three-file mint reports
+                # which transport was refused, not just the main skin's name.
+                raise OSError(f"could not write {target.name}: {exc}") from exc
+            if created is not None:
+                created.append(target)
         else:
             try:
                 target.unlink()
@@ -2500,6 +2676,19 @@ def _mint_owned_pair(name: str, light: dict[str, str], dark: dict[str, str], lab
 
 
 _ENSURE_OWNED_PAIRS_RAN = False
+
+
+def _invalidate_owned_pairs_cache() -> None:
+    """A write changed the skin set: let the next listing re-check the pairs.
+
+    The repair is a one-shot boot migration, not a permanent invariant. A pack
+    import, duplicate, rename or delete that happens after the first listing
+    would otherwise run with a stale 'already repaired' flag and leave new
+    skins without their transports. The endpoints now mint their own pairs;
+    this flag is the safety net for older records, not their primary writer.
+    """
+    global _ENSURE_OWNED_PAIRS_RAN
+    _ENSURE_OWNED_PAIRS_RAN = False
 
 
 def _ensure_owned_pairs() -> None:
@@ -2991,12 +3180,22 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
                     data["typography"] = skin["typography"]
                 _atomic_write_text(target, _dump_skin_yaml(data))
                 created.append(target)
+                # A pack import writes real skins, so it mints their transports
+                # here and now. Relying on the one-shot `_ensure_owned_pairs`
+                # repair left every bundle imported after the pane's first
+                # list without a gateway pair.
+                _mint_owned_pair(
+                    skin["name"], skin["light"], skin["dark"], skin["label"], created=created
+                )
                 index[skin["name"]] = _new_owned_record(
                     index,
                     label=skin["label"],
                     pack=pack_slug or None,
                     ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 )
+                gateway = _derive_gateway(skin["name"], skins_dir)
+                if gateway:
+                    index[skin["name"]]["gateway"] = gateway
                 imported.append(skin["name"])
 
             if imported:
@@ -3046,6 +3245,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
                 f"the pack import failed part-way ({exc}); everything it wrote was rolled back",
             ) from exc
 
+    _invalidate_owned_pairs_cache()
     logger.info(
         "imported pack %s: %d new, %d skipped", pack_slug or name, len(imported), len(skipped)
     )
@@ -3103,56 +3303,55 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
                 index = _read_index_for_update()
             except IndexUnreadableError as exc:
                 raise _index_error(exc) from exc
-            # (original path, trash path) for every member moved, so a failed
-            # index write can put them back where they were.
+            # (original path, trash path) for every file moved so ANY failure —
+            # a locked transport or a failed index write — can undo the whole
+            # operation. Without the transports in this journal, a pack delete
+            # left each member's `-light`/`-dark` files as fake orphans.
             trashed_members: list[tuple[Path, Path]] = []
-            for member in members:
-                member_name = str(member)
-                if _is_unsafe_name(member_name):
-                    continue
-                # ONLY skins Chroma owns. `delete_skin` refuses anything without
-                # a provenance record ("both operations act only on skins Chroma
-                # owns"), but this path used to take the pack record's member
-                # list on trust and moved ANY matching skin to the trash — a
-                # skin the user wrote by hand included.
-                if not isinstance(index.get(member_name), dict):
-                    continue
-                target = _skins_dir() / f"{member_name}.yaml"
-                if not target.is_file():
-                    index.pop(member_name, None)  # a vanished member: drop the stale record
-                    continue
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-                trashed = _trash_dir() / f"{member_name}-{stamp}.yaml"
-                try:
-                    os.replace(target, trashed)
-                except OSError as exc:
-                    raise HTTPException(
-                        500,
-                        f"could not move the pack member '{member_name}' to the trash "
-                        f"({trashed.name}): {exc}",
-                    ) from exc
-                trashed_members.append((target, trashed))
-                index.pop(member_name, None)
-                removed.append(member_name)
-            try:
-                _write_index(index)
-            except OSError as exc:
-                # The members are already in the trash but the index still names
-                # them, so the skins would be gone from the CLI while the error
-                # blamed the index alone. Put them back: a failed index write
-                # must not take the user's skins away.
+
+            def rollback_note() -> str:
                 unrestored = _restore_trashed_members(trashed_members)
-                note = (
+                return (
                     ""
                     if not unrestored
                     else f"; {len(unrestored)} member(s) could not be put back and are "
                     f"in the trash: {', '.join(unrestored)}"
                 )
+
+            try:
+                for member in members:
+                    member_name = str(member)
+                    if _is_unsafe_name(member_name):
+                        continue
+                    # ONLY skins Chroma owns. `delete_skin` refuses anything without
+                    # a provenance record, and this path must not take the pack
+                    # record's member list on trust and trash a hand-written skin.
+                    record = index.get(member_name)
+                    if not isinstance(record, dict):
+                        continue
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+                    moved = _trash_skin_group(member_name, stamp, record)
+                    trashed_members.extend(moved)
+                    index.pop(member_name, None)
+                    if any(source.name == f"{member_name}.yaml" for source, _ in moved):
+                        removed.append(member_name)
+                _write_index(index)
+            except HTTPException as exc:
+                note = rollback_note()
+                raise HTTPException(
+                    500, f"could not delete the pack's skins: {exc.detail}{note}"
+                ) from exc
+            except OSError as exc:
+                # The members are already in the trash but the index still names
+                # them, so the skins would be gone from the CLI while the error
+                # blamed the index alone. Put them ALL back before reporting.
+                note = rollback_note()
                 raise HTTPException(
                     500,
                     f"could not update the skin provenance index ({_index_path()}): {exc}. "
                     f"Fix free space or permissions and retry{note}.",
                 ) from exc
+        _invalidate_owned_pairs_cache()
 
     try:
         path.unlink()
@@ -3164,6 +3363,15 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
 
 @router.post("/trash/purge")
 def purge_trash(retention_days: int = TRASH_RETENTION_DAYS) -> dict[str, Any]:
+    # A negative retention makes every file older than the future cutoff, so a
+    # typo destroys the WHOLE recoverable trash instead of the old tail. Refuse
+    # it at the boundary; zero ("purge everything now") stays legal.
+    if retention_days < 0:
+        raise HTTPException(
+            400,
+            "retention_days must be zero or positive; a negative value would "
+            "purge the whole trash",
+        )
     trash = _trash_dir()
     cutoff = datetime.now(timezone.utc).timestamp() - retention_days * 86400
     removed = 0

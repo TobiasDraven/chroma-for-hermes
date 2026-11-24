@@ -5,6 +5,40 @@ Notable changes to Chroma are documented here. This project uses
 
 ## [Unreleased]
 
+## [2.10.2] - 2026-11-24
+
+Full adversarial hardening pass across backend integrity, frontend UX flows,
+and documentation/catalog conformance.
+
+### Fixed
+
+- **Boot persistence for forks and owned-skin edits:** `foldSavedSkin` and
+  `foldDuplicate` now cache the skin in Chroma's boot store (`persistTheme`) so
+  forked and edited skins survive a restart.
+- **Mode toggle & preview UX:** the preview-mode toggle works for core/native
+  themes (`nous` et al.); a successful host mode hand-off no longer reverts when
+  gateway sync returns false (profile scope / no gateway); applying a card clears
+  the host preview overlay.
+- **Editor & card workflows:** `Escape` in the "Save as new" field cancels only
+  the inline prompt instead of closing the dialog and discarding the draft;
+  unindexed/orphan cards show only the supported Delete action (no 404-ing
+  Rename/Export/Edit/category controls); rename drops the old card, moves the
+  boot record, re-registers the new name, and updates the active record; reset
+  and imported-skin override saves re-hand-off immediately; local-only imports
+  have a working local delete path.
+- **Backend transport & rollback integrity:** companion `-light`/`-dark`
+  transports of unindexed skins are excluded from orphan listing and swept on
+  force-delete; rename, duplicate, pack import, and `delete_pack(withSkins=True)`
+  now roll back or sweep companion transports atomically; vanished-file delete
+  cleans up leftover transports; `purge_trash` rejects negative retention days.
+- **Build & validation gates:** `check-package.py` now enforces the plugin
+  export check; `check-packs.py` catches corrupt YAML and validates `#rrggbb`
+  hex values.
+- **Docs & disclosure conformance:** `DISCLOSURE.md`, `CATALOG-SUBMISSION.md`,
+  `docs/catalog/chroma.yaml`, `SPEC.md`, `ARCH.md`, `TASKS.md`, `README.md`, and
+  `chroma/README.md` updated to match the provider-only architecture, all 20
+  backend routes, and upstream issue `#156281`.
+
 ## [2.10.1] - 2026-11-16
 
 A forked skin that survived a reinstall is no longer a dead end. It used to keep

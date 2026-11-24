@@ -1540,7 +1540,9 @@ class PackDeleteTests(PackTestCase):
         for name in ("one", "two"):
             self.assertFalse((Path(self.home) / "skins" / f"{name}.yaml").is_file())
         trash = list((Path(self.home) / "skins" / ".chroma" / "_trash").glob("*.yaml"))
-        self.assertEqual(len(trash), 2, "members must be trashed, never unlinked")
+        # Each member's `-light` and `-dark` transports go with it: leaving
+        # them behind would list two fake orphans per deleted skin.
+        self.assertEqual(len(trash), 6, "members and their transports must be trashed, never unlinked")
         self.assertEqual(self.api._read_index(), {})
         self.assertEqual(self.api.list_packs()["count"], 0)
 

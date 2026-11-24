@@ -106,13 +106,17 @@ def main() -> int:
     #    a user reading the wrong number off the pane.
     build = PACKAGE / "desktop" / "plugin.js"
     if build.exists():
-        stamp = re.search(r"const BUILD_STAMP = '([^']+)'", build.read_text(encoding="utf-8", errors="replace"))
+        build_text = build.read_text(encoding="utf-8", errors="replace")
+        stamp = re.search(r"const BUILD_STAMP = '([^']+)'", build_text)
         if not stamp:
             fail(problems, "desktop/plugin.js carries no BUILD_STAMP")
         elif stamp.group(1) != version:
             fail(problems, f"desktop/plugin.js BUILD_STAMP {stamp.group(1)!r} != VERSION {version!r}")
-        if "export default {" in build.read_text(encoding="utf-8", errors="replace"):
-            pass  # the loader's contract: the build exports the plugin object
+        # The loader's contract: the committed build must export the plugin
+        # object. A `pass` here made the check a no-op — a build with no export
+        # passed the gate and the host loaded nothing, reporting no error.
+        if not re.search(r"(?m)^\s*export\s+default\s*\{", build_text):
+            fail(problems, "desktop/plugin.js has no 'export default {' — the loader cannot load it")
 
     # 4. Nothing that should never ship is TRACKED. `.gitignore` hides these from
     #    `git status`; a file added before the ignore line still needs removing.

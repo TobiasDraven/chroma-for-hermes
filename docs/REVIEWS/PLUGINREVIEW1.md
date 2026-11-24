@@ -69,3 +69,20 @@ Recorded verbatim 2026-11-10. Do not edit the quoted text; add notes below it.
   this review. Backend work happens only if the pane change requires it.
 - Upstream will re-pin the catalog entry's `sha:` themselves at merge; we re-pin
   our own fork's entry after the push and comment on the PR.
+
+## Resolution note — 2.10.2
+
+The quoted review is kept verbatim. Its `plugin.js` line citations describe the
+tree at `494770ba`, not the current one; locate current code by symbol.
+
+| # | State in the submitted tree |
+|:--|:--|
+| 1 | Closed in 2.10.0. `applyDesktopTheme` and both bridge calls are gone; `handThemeToProvider()` hands a name and polarity to `useTheme().setTheme`/`setMode` (or `requestTheme` outside React). `grep -nE 'documentElement|setProperty|setTitleBarTheme|setNativeTheme' chroma/desktop/plugin.template.js` → no matches. The provider paints root tokens and native chrome. |
+| 2 | Closed in 2.10.0. No `hermes-desktop-*` or `hermes-boot-*` key is written: `hermes-desktop-user-themes-v1` is read once as a seed behind `chroma-imported-seeded-v1`, and the appearance keys are a read-only fallback. All plugin state is `chroma-*` through `ctx.storage` with a localStorage shim. The SDK-gap issue was filed as [NousResearch/hermes-agent#156281](https://github.com/NousResearch/hermes-agent/issues/156281). |
+| 3 | Closed in 2.10.0. `tweakcnUrl()` accepts https on `tweakcn.com` (or `www.`) only, refuses other hosts and schemes by name, and rebuilds `/r/themes/<slug>.json` from the slug. |
+| 4 | Closed in 2.10.0. Theme name and mode come from `useTheme()`; no `MutationObserver` remains. |
+
+`docs/DISCLOSURE.md`, `docs/catalog/chroma.yaml`, the README "What it touches"
+sections and the catalog PR draft now describe this architecture. The admission
+gate command is `hermes plugins validate chroma`; the catalog `sha:` is re-pinned
+at submission time (`docs/CATALOG-SUBMISSION.md`).
