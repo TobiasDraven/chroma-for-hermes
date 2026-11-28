@@ -46,15 +46,23 @@ Ordered by user impact, not by ease.
 2. **Atomicity and concurrency.** Two panes, two REST calls, one index. Every write path
    must survive: process death between file write and index write, a second request
    during a rename, a pack import colliding with a delete.
-3. **Token validation and legibility.** A skin that writes but cannot be read is a bug we
+3. **Sidecar sweep completeness.** `.chroma/` holds `index.json`, the category file, the
+   override record and `_trash/`. Every destructive path must sweep all of them for the
+   skin it touches, through one function. A store added later (V2.3 adds
+   `_originals/`) must be impossible to orphan by omission. Audit this before V2.3
+   builds on it.
+4. **Reversibility of destructive paths.** Every action that overwrites or removes must
+   have a stated way back, and that way back must be tested. Where it does not exist
+   today, the campaign names it rather than inventing it in V2.3.
+5. **Token validation and legibility.** A skin that writes but cannot be read is a bug we
    ship to every user of that skin: unknown tokens, non-hex values, missing required
    tokens, `light_colors` present but `colors` absent, contrast below 4.5:1 on body text.
-4. **Host drift.** Hermes is `>=0.22.2` for us, `0.23.x` in canary. Every host seam we
+6. **Host drift.** Hermes is `>=0.22.2` for us, `0.23.x` in canary. Every host seam we
    use (`THEMES_AREA`, `requestTheme`, `useTheme`, `config.set`, `host.onEvent`) must
    degrade rather than throw when absent or renamed.
-5. **UX flows that dead-end.** Applying a card, previewing, editing, resetting,
+7. **UX flows that dead-end.** Applying a card, previewing, editing, resetting,
    deleting, importing, exporting, switching profile, switching mode.
-6. **Docs and spec drift.** `AGENTS.md` §3.4 still describes the retired
+8. **Docs and spec drift.** `AGENTS.md` §3.4 still describes the retired
    `hermes-boot-*` writes; `requires_hermes` may be lower than the code needs.
 
 ## Shape of the campaign

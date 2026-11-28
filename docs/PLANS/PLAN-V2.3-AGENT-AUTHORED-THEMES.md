@@ -54,7 +54,7 @@ the same pane as every other skin — because it *is* every other skin.
 
 ### 1. Two tools, one store
 
-**`chroma_theme`** — create, update or apply a skin.
+**`chroma_theme`** — create, edit in place, or apply a skin.
 
 ```
 name*            string   title shown in the grid ("Alpine Morning")
@@ -66,11 +66,16 @@ secondary        hex      optional second accent
 foreground       hex      optional explicit ink
 tokens           object   optional exact overrides for any Hermes token
 base             string   optional existing skin to layer over (name or slug)
+in_place         boolean  default false — true edits `base` itself
+category         string   existing category title or id, or a new title to create
 apply            boolean  default true; false only saves
 ```
 
-**`chroma_gallery`** — `action: list | apply | delete`, plus `name`. Listing returns
-`{name, slug, source, mode, description}` so the model can talk about what exists.
+**`chroma_gallery`** — `action: list | categories | apply | revert | delete | off`,
+plus `name`. `categories` returns `{id, title, count}` so the model can *suggest* a
+category from what exists instead of inventing one. `revert` restores a skin to its
+original (see §6). Listing returns `{name, slug, source, mode, category, description}`.
+
 
 ### 2. Palette engine — `chroma/dashboard/palette.py` (pure, no I/O)
 
@@ -113,7 +118,48 @@ class, and nothing about it is hidden.
 5. Tool result tells the model exactly what happened and what moved ("dark body text
    #8a8a8a → #c9c9c9 to reach 7:1"), so it can report honestly.
 
-### 6. Refusals, not surprises
+### 6. Fallback — reverting to the original
+
+An edit that cannot be undone is a trap, and the Captain asked for in-place editing with
+a way back. So **every skin keeps its first state**, and one action restores it.
+
+| Skin kind | Where the original lives | What `revert` does |
+|---|---|---|
+| Owned skin (created by agent or UI, or a fork, or an imported pack skin) | `.chroma/_originals/<name>.yaml`, written **once**, on first modification, never overwritten | copy the snapshot back over the skin, re-register, re-apply, keep the category and provenance |
+| Shipped/preset skin (not ours) | it is the shipped file; edits live as an override record | delete this skin's override entry, so the shipped file shows again |
+| Skin with no snapshot and no override | nothing to do | refuse: `{ok:false, error:"nothing to revert to"}` — never invent a state |
+
+Rules that make this safe:
+
+1. **Snapshot before write, in the same operation.** Read the current file, write the
+   snapshot with the same atomic helper, then write the new skin. A crash between the two
+   leaves an unused snapshot, which is harmless; it never leaves a lost original.
+2. **Never overwrite a snapshot.** If `_originals/<name>.yaml` exists, the original is
+   already captured. A second edit must not replace the first state with the second.
+3. **The snapshot follows the skin.** Rename moves the snapshot with the file;
+   duplicate takes a copy only when the duplicate is itself first edited; delete sweeps
+   the snapshot, so no orphan sidecar is left behind.
+4. **The pane shows it.** "Revert to original" appears on an edited skin, beside the
+   existing Undo. Undo steps back one change; Revert goes to the first state. Both are
+   visible, and the difference is stated in the UI text.
+5. **The tool can do it, and says so.** `chroma_gallery {action:"revert", name}` restores
+   and reports what changed. This is what makes in-place editing safe for a model: the
+   agent may redesign a skin repeatedly and the user keeps a way home.
+
+### 7. Categories — suggest first, create when told
+
+1. The tool takes `category` as a **title or an id**. An existing match assigns it.
+2. No match: the skin is written **uncategorised**, and the result carries a
+   `category_suggestion` block — the closest existing titles by token overlap, plus a
+   proposed new title and id. The model offers them to the user in one line.
+3. `create_category: true` (or an explicit "make a category called X" from the user)
+   creates it, reusing `create_category` (`plugin_api.py:2287`) so the id rules, built-in
+   refusals and atomic write are the same as the UI's. A slug collision gets a numbered
+   id, never a 409.
+4. The agent never silently invents a taxonomy: a new category is created only when asked,
+   or when the suggestion is accepted.
+
+### 8. Refusals, not surprises
 
 - Unparseable or missing seed → `{ok: false, error, hint}`, nothing written.
 - A requested token that would break legibility → accepted, then corrected upward, and
@@ -123,13 +169,14 @@ class, and nothing about it is hidden.
 - Rate limit: 20 agent skins per hour per profile; above that, refuse with a hint. A model
   in a loop must not fill the store.
 
-### 7. Skill — `chroma:theme-design`
+### 9. Skill — `chroma:theme-design`
 
 Registered from the plugin, shipped in `chroma/skills/theme-design/SKILL.md`. Contents:
 the 14 token roles, what each is for, house rules (never pure black on pure white;
 accent 3:1 minimum; warning is amber; do not recolour `ui_error` to anything but red),
-three worked examples, and "call `chroma_gallery` first when the user says 'another one
-like X'".
+three worked examples, when to set `in_place: true` (only when the user names an
+existing skin and asks to change it), when to offer a category instead of inventing one,
+and "call `chroma_gallery` first when the user says 'another one like X'".
 
 ## Phases and acceptance
 
@@ -137,14 +184,18 @@ like X'".
 |---|---|---|
 | P0 Seams | A no-op `chroma_ping` tool registered, `provides_tools` declared, `/chroma` echo command, skill registration | `hermes plugins validate chroma` PASSED with tools declared; the tool appears in a live session and answers |
 | P1 Palette | `palette.py` + property tests | Random seeds always yield a token set passing all floors; light and dark both legible |
-| P2 Builder | Skin record builder, name allocator, index/source fields | Case, Unicode and collision cases never 409 and never duplicate a label |
-| P3 Tools | `chroma_theme`, `chroma_gallery`, `/chroma`, skill | Tool unit tests with a fake ctx: file written, index updated, event emitted, refusal paths clean |
-| P4 Delivery | Desktop event handler, pending slot, badge, Undo | Flow test: event → apply called with the right name; pending applies once on mount; Undo restores the previous skin |
+| P2 Builder | Skin record builder, name allocator, `_originals` snapshot store, index/source fields | Case, Unicode and collision cases never 409 and never duplicate a label; first edit writes exactly one snapshot |
+| P3 Tools | `chroma_theme`, `chroma_gallery`, `/chroma`, skill | Tool unit tests with a fake ctx: file written, index updated, event emitted, refusal paths clean; in-place edit, revert and category suggestion each covered |
+| P4 Delivery | Desktop event handler, pending slot, badge, Undo, Revert | Flow test: event → apply called with the right name; pending applies once on mount; Undo steps back one change; Revert returns the first state |
 | P5 Release | Docs, catalog description, CHANGELOG, version 2.12.0, catalog re-pin PR | All gates green; docs describe the tool and the skill; PR opened for the catalog |
 
 ## Test plan (the part that decides whether this works)
 
 - **Unit:** palette floors, name allocation, token validation, refusal messages.
+- **Reversibility:** edit an owned skin three times, revert, assert the file matches the
+  first state byte-for-byte and the snapshot is still the first state, not the third.
+  Rename an edited skin and assert the snapshot moved; delete it and assert no snapshot
+  survives. Revert a never-edited skin and assert a clean refusal.
 - **Contract:** every tool schema is valid JSON Schema and every declared tool is
   registered (the admission gate already diffs this).
 - **Integration:** fake `ctx` harness — call the handler, assert skin file, index entry,
@@ -164,14 +215,18 @@ like X'".
 | A tool that works only with a window open | Pending slot, tested by calling the handler with no session id |
 | Prompt injection through `name`/`description` | Sanitise to printable text, cap length, escape on render, never interpolate into HTML |
 | Two stores again | The tool writes through the same functions the REST routes use; no new store |
+| A snapshot stranded by a rename or delete | Snapshot moves and sweeps in the same operation as the file; `purge_trash` sweeps orphan snapshots |
 | Host rename of `THEMES_AREA` / `requestTheme` | Already feature-detected; add a boot assertion that logs once when a seam is missing |
 | Scope creep into scenes | Named as a non-goal; a scene request is answered "Chroma makes skins, not backdrops" |
 
-## Open questions for the Captain
+## Decided by the Captain (2026-11-28)
 
-1. Should an agent-authored skin appear in a dedicated category ("Made with Hermes") or
-   land uncategorised?
-2. Should the tool be able to **edit** an existing skin in place (`base` + overrides), or
-   only ever create a new one? Aether allows both; in-place editing is riskier but more
-   useful.
-3. Is a `/chroma` slash command wanted at all, or is chat enough?
+1. **In-place editing is allowed**, and the agent may redesign a skin as often as the user
+   asks. Safety comes from §6: every skin keeps its first state and one action restores it.
+2. **The agent suggests a category, and may create one.** A suggestion is offered from the
+   existing set; a new category is created when the user accepts or asks for it (§7).
+3. Version labels: V2.2 = 2.11.0, V2.3 = 2.12.0. Tag `v2.10.2` marks the merged commit.
+
+## Open question
+
+1. Is a `/chroma` slash command wanted at all, or is chat enough?
