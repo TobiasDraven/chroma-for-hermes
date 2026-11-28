@@ -6,6 +6,15 @@ trigger that brings it back. Items already fixed in code are listed under
 `docs/PLANS/CHROMA-ROADMAP.md` holds the product roadmap;
 `docs/PLANS/CHROMA-IMPLEMENTATION.md` holds the campaign record.
 
+**In flight, 2026-11-29 — V2.2 campaign (release 2.11.0).** Review and bug-fix pass on
+HEAD `159d177`. Baseline measured, not remembered: node 315/315 pass · pytest 282 passed /
+4 skipped · check-package OK · check-packs OK · check-host-classes OK · `hermes plugins
+validate chroma` passed. Record: `docs/REVIEWS/v2.2/00-baseline.md`. Round 1 is seven
+read-only lanes writing `docs/REVIEWS/v2.2/R<N>-*.md`. Stage 3 of the campaign — the
+category lifecycle (`PATCH /categories/{id}`, `PUT /categories/order`, one-field create,
+rename/reorder in the manager, a delete confirm that names its cost, and pack import
+forbidden to overwrite a local title) — is the one feature in this release.
+
 ## Features
 
 | Item | Trigger / reason |
