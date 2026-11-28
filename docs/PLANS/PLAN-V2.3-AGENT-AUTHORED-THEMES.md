@@ -288,7 +288,11 @@ the "no agent tools" disclosure, re-pinned image and screenshot URLs, and
 2. The agent suggests a category and may create one on acceptance (§8).
 3. Version labels: V2.2 = 2.11.0, V2.3 = 2.12.0; `v2.10.2` tags the merged commit.
 
-## 16. Open question
+## 16. Deferred to V2.4
 
-Is a `/chroma` slash command wanted (`/chroma list`, `/chroma alpine-morning`), or is chat
-enough? Deferred to P5 either way.
+- **A `/chroma` slash command** (`/chroma list`, `/chroma <name>`). The Captain deferred it
+  to V2.4 on 2026-11-28. The seam is verified (`ctx.register_command`,
+  `plugins_context.py:470`) and `ask_choice` is available for a picker
+  (`plugins_context.py:439`), so it is a small, well-understood addition — it simply does
+  not belong in the release that introduces agent authoring. Chat is the sole entry point
+  in V2.3.

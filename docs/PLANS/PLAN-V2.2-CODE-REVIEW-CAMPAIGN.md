@@ -150,6 +150,6 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 - **Fix lanes colliding** on `plugin.template.js`. Counter: one writer per file, and the
   regenerated `plugin.js` is never edited by hand.
 - **Scope creep** into features. Counter: V2.3 owns the features; V2.2 rejects them by
-  name.
+  name. V2.4 is reserved for the `/chroma` command the Captain deferred (2026-11-28).
 - **Gate debt silently repinned.** Counter: R7 reports the pin delta, and the fix owner
   who moves a pinned file moves the pin in the same commit.
