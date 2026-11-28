@@ -291,7 +291,7 @@ the "no agent tools" disclosure, re-pinned image and screenshot URLs, and
 ## 16. Deferred to V2.4
 
 - **A `/chroma` slash command** (`/chroma list`, `/chroma <name>`). The Captain deferred it
-  to V2.4 on 2026-11-28. The seam is verified (`ctx.register_command`,
+  to V2.4 on 2026-11-28, where it is F1 of `PLAN-V2.4-FEATURE-RELEASE.md`. The seam is verified (`ctx.register_command`,
   `plugins_context.py:470`) and `ask_choice` is available for a picker
   (`plugins_context.py:439`), so it is a small, well-understood addition — it simply does
   not belong in the release that introduces agent authoring. Chat is the sole entry point

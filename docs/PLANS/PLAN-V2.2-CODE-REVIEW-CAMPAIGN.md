@@ -17,7 +17,11 @@ transports, `purge_trash` negative days). This campaign repeats that method on p
 with a written scope, a baseline count, and an exit gate, instead of rediscovering the
 lanes each time.
 
-**Non-goal:** no new features. V2.2 changes behaviour only to correct it.
+**Non-goal:** no new features, **with one exception the Captain ordered on 2026-11-28** —
+category management (§Stage 3). V2.3 lets an agent create a category; a category the user
+cannot rename, reorder or safely delete is the same trap as the fork he could not delete.
+That exception is scoped, sequenced after the fixes, and carries its own tests. Everything
+else in V2.2 changes behaviour only to correct it.
 
 ## Baseline (measure, never trust)
 
@@ -106,6 +110,72 @@ that lies.
 Two reviewers with distinct focuses (security/attack vs conformance/breakage) on the full
 diff, then the full gate battery re-run from a clean worktree, then a release.
 
+## Stage 3 — category management (the one scoped feature)
+
+**Why here and not in V2.4.** V2.3's agent will create categories. A surface that can
+create but not rename or safely remove is a half-lifecycle, and the user pays for it. So the
+lifecycle closes in the release that precedes agent authoring.
+
+**What exists today, verified** (`chroma/dashboard/plugin_api.py`,
+`chroma/desktop/plugin.template.js`):
+
+- `GET /categories` (`:2268`), `POST /categories` (`:2286`), `DELETE /categories/{id}`
+  (`:2323`). **No rename route. No reorder route.** The record is `{id, title, order}`, and
+  `order` is written once at create time (`:2309`) and never again.
+- Delete is safe by construction: it removes a sidecar record and touches no skin file, and
+  an assigned skin falls back to its measured shelf (`:2318-2322`).
+- The pane already has a category manager modal (`categoriesOpen`, `:5475`), with create
+  (`createCategory` `:1606`, handler `:6292`), delete (`:1616`, handler `:6316`), per-skin
+  assign (`putSkinCategory` `:1624`, used at `:6339`) and the measured-shelf fallback
+  (`effectiveCategory` `:1643`).
+
+**The four defects that make it a lifecycle gap:**
+
+1. **The create form demands an id.** `handleCreateCategory` refuses an empty id
+   (`:6294-6297`), while the backend's own contract says the opposite — *"`id` is optional:
+   an empty id is slugified from the title, so the pane can offer a one-field form"*
+   (`plugin_api.py:2259-2261`). The user is made to invent a slug by hand.
+2. **No rename.** A typo in a title is permanent short of delete-and-recreate, which drops
+   every assignment.
+3. **No reorder.** `order` exists, the pane renders in saved order, and nothing can change it.
+4. **Delete does not say what it costs.** It notifies *after* removing; the count of skins
+   that will fall back is never shown before the click, and there is no confirmation.
+5. **Pack import silently overwrites a user's title.** If a pack carries category `id` that
+   already exists with a different title, `_import_pack` **replaces the local title**
+   (`:3029-3034`, `record["title"] = ctitle`). A rename added by this stage would be undone
+   by the next pack import, and today a user's own wording is destroyed without a word.
+6. **`order` collides after a delete.** New records take `len(BUILTIN_CATEGORY_IDS) +
+   len(categories)` (`:2313`, and again at `:3037`). Delete one of three, add one, and two
+   records share an `order` — the sort in `_sorted_categories` (`:1545-1552`) then decides by
+   tie-break, so the displayed order is arbitrary.
+
+**Scope (two routes, one modal, tests):**
+
+| Work | Rule |
+|---|---|
+| `PATCH /categories/{id}` — title only | The **id is immutable**: it is the key every assignment holds (`:2042`), so renaming the id would orphan skins. Title is display-only. Built-in ids refuse `409`. |
+| `PUT /categories/order` — body `{ids: [...]}` | Every id must be a known user category, no duplicates, no built-ins; the list rewrites `order` as `len(BUILTIN_CATEGORY_IDS) + i`. A partial list is refused, never silently appended. |
+| Create form: one field | Title only. The id is slugified by the backend and **shown as a preview** before the click, so the user still knows what they are getting. |
+| Pack import must not overwrite a local title | A differing title is reported as a conflict and left alone; the import never edits a category the user has already seen. Same rule as the skin label. |
+| `order` is dense and collision-free | After any create, delete or reorder, reassign `order` as `len(BUILTIN_CATEGORY_IDS) + i` across the whole list in display order — one function, called by all three paths. |
+| Manager list | Title, id, skin count, up/down reorder, rename-in-place, delete behind a confirm that names the affected count and states the fallback. Built-ins render read-only with the reason. |
+
+**Acceptance — every line is a test, not a screenshot:**
+
+- Rename a category holding three skins: all three keep it; the id is unchanged.
+- Reorder survives a pane reload and a backend restart; a body missing one id is refused
+  `400` with the missing id named.
+- Create with a title only yields the slugified id; two titles that slugify the same give
+  `409`, and the pane shows it as a field complaint, not a toast alone.
+- Delete a category holding skins: the confirm names the count; after it, those skins show
+  under their measured shelf and **no skin file changed** (hash the directory before and
+  after).
+- Built-in ids refuse rename, reorder and delete with `409`, and the UI never offers them.
+- Import a pack that carries a category id the user renamed: the user's title survives and
+  the conflict is reported once, by name.
+- Delete one of three categories, create one: no two records share an `order`, and the
+  displayed order matches the saved order exactly.
+
 ## New test infrastructure (deliverables, not aspirations)
 
 - **Coverage measurement** on `plugin_api.py`, wired into CI as a report (not a gate
@@ -114,6 +184,8 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
   names (case, Unicode, length), assert invariants rather than examples.
 - **Concurrency test:** two threads writing and renaming through the real API module.
 - **Load test:** list/edit with 300 skins; assert route latency stays sane.
+- **Category lifecycle tests (Stage 3):** the five acceptance lines above, as pytest for
+  the routes and node tests for the pure helpers.
 - **Contrast test for every shipped skin and pack:** body text ≥ 4.5:1, UI accent ≥ 3:1.
   A shipped skin that fails legibility fails the gate.
 
@@ -131,7 +203,9 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 4. `hermes plugins validate C:/DEV/hermes-theme-picker/chroma` PASSED (local only — CI
    cannot run it, `ci.yml:100-106`); CI green on all five jobs, with the rigour job green
    at its pin.
-5. Tag `v2.11.0`, push, then open a **catalog re-pin PR** (the only path by which users
+5. Stage 3 acceptance holds: rename keeps assignments, reorder persists across a restart,
+   a title-only create is slugified, and a delete names its cost and touches no skin file.
+6. Tag `v2.11.0`, push, then open a **catalog re-pin PR** (the only path by which users
    receive it).
 
 ## Effort
@@ -139,7 +213,8 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 | Round | Lanes | Wall clock |
 |---|---|---|
 | Review | 7 parallel | one session |
-| Fix | 3–4 parallel | one to two sessions |
+| Fix | 4 parallel | one to two sessions |
+| Stage 3 (categories) | 1 owner, backend then frontend | one session |
 | Verify | 2 parallel + gates | one session |
 
 ## Risks
@@ -150,6 +225,10 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 - **Fix lanes colliding** on `plugin.template.js`. Counter: one writer per file, and the
   regenerated `plugin.js` is never edited by hand.
 - **Scope creep** into features. Counter: V2.3 owns the features; V2.2 rejects them by
-  name. V2.4 is reserved for the `/chroma` command the Captain deferred (2026-11-28).
+  name. V2.4 (`PLAN-V2.4-FEATURE-RELEASE.md`) owns the feature set the Captain approved on
+  2026-11-28 — the `/chroma` command, seed derivation, randomise, search and legibility
+  filter, bulk operations, and completed VS Code/CSS import.
+- **Stage 3 growing.** Counter: two routes and one modal, listed line by line above; a
+  request for reorder-by-drag or per-category colour is a V2.4 answer, not a V2.2 one.
 - **Gate debt silently repinned.** Counter: R7 reports the pin delta, and the fix owner
   who moves a pinned file moves the pin in the same commit.
