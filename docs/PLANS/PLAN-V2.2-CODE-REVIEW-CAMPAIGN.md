@@ -29,7 +29,7 @@ lanes each time.
 | `scripts/check-package.py` | OK at 2.10.2, 15 package files |
 | `scripts/check-host-classes.py` | 7 sheets, 134 classes, 0 missing |
 | `hermes plugins validate chroma` | PASSED |
-| CI | 5 jobs green |
+| CI | 5 jobs pass. The `rigour` job passes **against a pinned finding set** (`ci.yml:277-299`), not because the code is clean. |
 
 Re-measure at campaign start and record the numbers in `docs/REVIEWS/v2.2-baseline.md`.
 A count from a doc is not a baseline (see MEMORY: GATE-COUNTS-ROT).
@@ -62,14 +62,16 @@ Ordered by user impact, not by ease.
    degrade rather than throw when absent or renamed.
 7. **UX flows that dead-end.** Applying a card, previewing, editing, resetting,
    deleting, importing, exporting, switching profile, switching mode.
-8. **Docs and spec drift.** `AGENTS.md` §3.4 still describes the retired
-   `hermes-boot-*` writes; `requires_hermes` may be lower than the code needs.
+8. **Docs and spec drift.** `AGENTS.md` §3.4 and `DELEGATEDAGENTS.md:91-96` both still
+   describe the retired `hermes-boot-*` writes, which the code has not done since
+   2026-11-15; `requires_hermes` may be lower than the code needs. The *contract* is
+   wrong, not just the prose.
 
 ## Shape of the campaign
 
 Three rounds, each with a written artifact.
 
-### Round 1 — six read-only review lanes (parallel)
+### Round 1 — seven read-only review lanes (parallel)
 
 Each lane is a subagent or opencode lane with a **read-only** mandate, its own scope, an
 evidence rule (no claim from memory; cite file and line; mark UNVERIFIED), and its own
@@ -82,16 +84,22 @@ output file under `docs/REVIEWS/v2.2/`.
 | R3 Identity & naming | `_free_duplicate_name`, rename, import, pack member names | collision table incl. case/Unicode/length |
 | R4 Desktop lifecycle | `plugin.js` mount/unmount, listeners, timers, observers | leak list, stale-closure list |
 | R5 UX walkthrough | every flow as a hostile user, with screenshots | defects with reproduction steps |
-| R6 Docs & spec | README, SPEC, ARCH, DISCLOSURE, AGENTS, catalog yaml | mismatch table, version claims |
+| R6 Docs & spec | README, SPEC, ARCH, DISCLOSURE, AGENTS, DELEGATEDAGENTS, catalog yaml | mismatch table, version claims |
+| R7 Gate debt | rigour pin (`ci.yml:277-299`), `docs/TASKS.md:49-50` open complexity findings, file-size debt, coverage | the exact pin delta any change will cause, and which debt is worth paying now |
 
 Each lane ends with `APPROVE` or a numbered findings list with severity. Findings must be
 reproduced by the lane, not inferred.
 
-### Round 2 — fix lanes (disjoint files, max 6)
+### Round 2 — four fix owners (disjoint files)
 
-Fix batches are cut by file ownership so no two lanes write the same file:
+Fix batches are cut by file ownership so no two writers touch one file — four owners:
 `plugin_api.py` (backend), `plugin.template.js` (frontend), `scripts/` + `tests/`
 (gates), `docs/` (prose). Each fix carries one runnable check. One commit per batch.
+
+**The rigour pin moves with the change.** `ci.yml:277-299` pins the exact finding set,
+including the file-size list, and `AGENTS.md:318-321` requires the pin to move in the same
+commit. Adding `docs/REVIEWS/v2.2/**` therefore moves it. A pin left behind is a green
+that lies.
 
 ### Round 3 — independent verification
 
@@ -114,9 +122,15 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 1. Every CRITICAL and HIGH finding is fixed with a test, or documented as accepted with a
    written reason in `docs/REVIEWS/v2.2/`.
 2. Full battery green from a clean clone, counts recorded against the baseline.
-3. No new gate that cannot run; no recorded green against a gate name not in
-   `package.json` or `scripts/`.
-4. `hermes plugins validate chroma` PASSED; CI green on all jobs.
+3. No new gate that cannot run. An accepted gate name is one of: a documented acceptance
+   command (`AGENTS.md:165-174`, `docs/SPEC.md:155-162`), a real `scripts/*.py`, a CI job
+   name, or `hermes plugins validate <path>`. **R6 must fix `AGENTS.md:172`**, which still
+   says `hermes plugins validate .` — the plugin lives in `chroma/`, so `.` at the repo
+   root fails. That is a documented command that cannot run. **`package.json` is forbidden** as a gate
+   registry (`AGENTS.md:77`) and is not one.
+4. `hermes plugins validate C:/DEV/hermes-theme-picker/chroma` PASSED (local only — CI
+   cannot run it, `ci.yml:100-106`); CI green on all five jobs, with the rigour job green
+   at its pin.
 5. Tag `v2.11.0`, push, then open a **catalog re-pin PR** (the only path by which users
    receive it).
 
@@ -124,7 +138,7 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 
 | Round | Lanes | Wall clock |
 |---|---|---|
-| Review | 6 parallel | one session |
+| Review | 7 parallel | one session |
 | Fix | 3–4 parallel | one to two sessions |
 | Verify | 2 parallel + gates | one session |
 
@@ -137,3 +151,5 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
   regenerated `plugin.js` is never edited by hand.
 - **Scope creep** into features. Counter: V2.3 owns the features; V2.2 rejects them by
   name.
+- **Gate debt silently repinned.** Counter: R7 reports the pin delta, and the fix owner
+  who moves a pinned file moves the pin in the same commit.

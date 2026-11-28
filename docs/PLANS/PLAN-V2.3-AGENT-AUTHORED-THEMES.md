@@ -2,231 +2,293 @@
 
 **Status:** planned, not started. **Depends on:** V2.2 exit (a hardened base).
 **Next release carrying this work:** `2.12.0` (label "V2.3").
+**Revised 2026-11-28** after a feasibility audit against the live host and code. Every
+finding is folded below; §12 records what changed and why.
 
 ## Intent
 
 The user says, in any chat: *"make me a theme like a cold alpine morning"* — and a
-finished skin appears in Chroma, applied, with an Undo. Not a mock, not a picture: a real
-Hermes skin with real tokens, in the same store as every other skin, editable in the same
-editor, exportable in the same pack.
+finished skin appears in Chroma, applied, with Undo and Revert. Not a mock, not a picture:
+a real Hermes skin, in the same store as every other skin, editable in the same editor,
+exportable in the same pack.
 
 ## Non-goals
 
-- No animated scenes, shaders or backdrops. That is Aether's product, not ours.
-- No second theme store. A skin an agent writes is a Chroma skin, with the same lifecycle.
-- No image generation and no remote calls from the plugin. The model does the designing.
+- No animated scenes, shaders or backdrops. That is Aether's product.
+- No second theme store. An agent skin is a Chroma skin with the same lifecycle.
+- No image generation, no remote calls from the plugin. The model designs; the code derives.
 
-## Prior art — `abundantbeing/aether` (MIT, `0.1.0`, created 2026-11-16)
+## 1. Prior art — `abundantbeing/aether` (MIT, `0.1.0`)
 
-Studied at source, not from its README. Cloned to scratch and read in full.
+Studied at source, pinned at `e328dba5c41d00d8d87213ecbe91c61fbaeaea7c` (shallow clone,
+2026-11-28). Re-read the pinned revision at implementation time; a table is not a source.
 
-| What it does | Where | Take it? |
+| Pattern | Evidence | Take? |
 |---|---|---|
-| Two agent tools declared in the manifest and registered at `register(ctx)` | `plugin.yaml` `provides_tools: [aether_theme, aether_gallery]`; `__init__.py:19-26` `ctx.register_tool(name, toolset, schema, handler, description, emoji)` | **COPY** the shape exactly. Our manifest declares `provides_tools: []` today. |
-| One tool schema that teaches the model how to behave | `_tools.py:27-92` — "Calm beats busy", "Reusing a name replaces that theme", `base` layering, `apply: true` default | **COPY** the principle: the description is prompt engineering, not documentation. |
-| Palette derived from 2–4 seeds, held to WCAG floors, every fix reported | `_palette.py:75-138` — `TEXT_FLOOR 7.0`, `SECONDARY_FLOOR 4.5`, `ACCENT_FLOOR 3.0`; `_settle_background` binary-searches OKLCH lightness so body text has room | **COPY** the discipline. Steal the idea, write our own module against our token roles. |
-| Delivery to the window that asked, with a pending slot when nobody is viewing | `_tools.py:174-193` `ctx.emit_to_session(session_id, 'theme', payload)`; else `store.set_pending(...)`; next Desktop acks over RPC | **COPY.** This is the seam that makes "ask in Telegram, see it on the Desktop" work. |
-| Desktop half subscribes to its own session event | `desktop-src/sync.js:169` `ctx.onEvent('plugin.aether.theme', handleEvent)` | **COPY** with our event name. |
-| Registers every theme into `sdk.THEMES_AREA`, retrying a few frames until the registry lands | `sync.js:39-46`, `request()` at `:57-60` | **COPY** — we already register into `THEMES_AREA`; we lack the retry-on-registration discipline for fresh names. |
-| A registered skill so the model can read design guidance on demand | `__init__.py:34-36` `ctx.register_skill('theme-design', SKILL.md)` | **COPY.** Token vocabulary is too large to cram into a tool description. |
-| `/aether` command with `ctx.ask_choice` picker | `_tools.py:313-333` | **COPY**, as `/chroma`. |
-| Its own theme store, separate from the host catalogue | `_store.py`, `rpc_state` | **AVOID.** Chroma already owns the skin store, index, categories, packs, editor and trash. A shadow store would repeat the exact two-stores fault that broke the Captain's fork. |
-| Own 27-key Desktop palette model | `_palette.py:110-137` (`DesktopThemeColors`) | **AVOID.** We write Hermes skin tokens (14 role tokens in a real skin today); we must not fork the token model. |
-| Scene engines, finishes, SVG scenes | `_spec.py` `ENGINES`/`FINISHES`, 1,136-line shader | **AVOID.** Different product. |
+| Tools declared in the manifest, registered at `register(ctx)` | `plugin.yaml` `provides_tools`; `__init__.py:21,23` (keyword call) | **COPY** |
+| A schema description written to steer the model ("calm beats busy", `base` layering, `apply` default) | `_tools.py:27-92` | **COPY the principle** |
+| Palette from 2–4 seeds, held to WCAG floors, every correction reported | `_palette.py:17-19` (floors), `:44-72` (`_settle_background`), `:75-138` (`derive`) | **COPY the discipline**; write our own against our roles |
+| Session delivery with a pending fallback | `_tools.py:174-193` | **COPY the split**, fix its flaw (§5) |
+| Desktop subscribes to its own session event | `desktop-src/sync.js:169`, `plugin.jsx:182` | **COPY** |
+| Design guidance shipped as a registered skill | `__init__.py:34-36` | **COPY** |
+| Its own theme store beside the host catalogue | `_store.py`, `rpc_state` | **REJECT** — the two-stores fault that stranded the Captain's fork |
+| Its own 26-key palette model (`Derived`) | `_palette.py:110-138` | **REJECT** — we write Hermes skin tokens |
+| Scene engines, finishes, 1,136-line shader | `_spec.py`, `shader.js` | **REJECT** — different product |
 
-**What we get that Aether cannot:** an agent-authored skin lands in `/skins`, gets
-categorised, renamed, exported in a pack, backed up, trashed with retention, and edited in
-the same pane as every other skin — because it *is* every other skin.
+**What we get that Aether cannot:** an agent skin lands in the skin store, gets
+categorised, renamed, exported in a pack, trashed with retention, and edited in the same
+pane — because it *is* every other skin.
 
-## Host seams — verified on the installed host, not assumed
+## 2. Host seams — verified, with the real signatures
 
-| Seam | Evidence |
-|---|---|
-| `ctx.register_tool(name, toolset, schema, handler, description, emoji)` | `hermes_cli/plugins_context.py:272` |
-| `ctx.register_command(name, fn, description, args_hint)` | `hermes_cli/plugins_context.py:470` |
-| `ctx.ask_choice(question, choices)` | `hermes_cli/plugins_context.py:439` |
-| `ctx.register_skill(name, path)` | `hermes_cli/plugins_content.py` |
-| `ctx.register_rpc(name, fn)` / `ctx.emit_to_session(session_id, event, payload)` | `hermes_cli/plugin_rpc.py` |
-| `provides_tools` is diffed against what `register()` actually registers | `hermes_cli/plugin_validate.py`; documented in our own `plugin.yaml:12-14` |
-| Desktop `ctx.onEvent('plugin.<id>.<event>', fn)` | already used by Chroma for `skin.changed` (`plugin.template.js:3022`) |
+| Seam | Evidence | Note |
+|---|---|---|
+| `ctx.register_tool(name, toolset, schema, handler, check_fn=None, requires_env=None, is_async=False, description="", emoji="", override=False)` | `hermes_cli/plugins_context.py:272-276` | **Keywords only.** Positional `description` binds to `check_fn`; `emoji` binds to `requires_env`. |
+| `ctx.register_command`, `ctx.ask_choice` | `plugins_context.py:470`, `:439` | fine |
+| `ctx.register_skill(name, path)` | `hermes_cli/plugins_content.py:32` | fine |
+| `ctx.register_rpc(name, fn)`, `ctx.emit_to_session(session_id, event, payload)` | `hermes_cli/plugin_rpc.py:18`, `:28` | the boolean is a socket ack, not a result (§5) |
+| Desktop `ctx.onEvent(type, listener)` at module scope | `apps/desktop/src/contrib/plugin.ts:135`, `:394` | plugin-scoped, disposed on unload; `type` is the **full** `plugin.<id>.<event>` name |
+| `provides_tools` diffing | `hermes_cli/plugin_validate.py:479-501` | **Names only.** Under-declaring fails, over-declaring warns, the toolset is never checked. A declared tool with a broken handler validates green. |
+| `session_id` reaches a tool handler | `tools/registry.py:1091-1094` | declare `**kwargs` and read it there |
 
-## Design
+`host.onEvent('skin.changed')` (`plugin.template.js:3022`) is a **core** event, not this
+mechanism; the plan does not rely on it.
 
-### 1. Two tools, one store
+## 3. Process boundary — the constraint that shapes the design
 
-**`chroma_theme`** — create, edit in place, or apply a skin.
+The dashboard half and the agent half are **two different module instances** of our code:
+the dashboard API is imported by file path as `hermes_dashboard_plugin_chroma`
+(`hermes_cli/web_server_dashboard.py:1400`), the agent half as a package
+(`hermes_cli/plugins_loader.py:817,834-841`). A relative import therefore yields a second
+copy of `plugin_api.py` with its own `_INDEX_LOCK` (`plugin_api.py:173`), and the
+allocator's own docstring — *"callers hold `_INDEX_LOCK`, so the check and the write are
+one step"* — would be false across the two paths. Two creates could both win one name and
+the loser would be silently overwritten.
+
+**And the agent half must not import `plugin_api` at all:** `chroma/__init__.py:26-30`
+records that the admission probe imports the entrypoint in a scratch subprocess with no
+Hermes packages, so pulling FastAPI in there can fail.
+
+**Resolution:** extract a dependency-free store module, `chroma/chroma_store.py`
+(stdlib only). It owns:
+
+- atomic write, and the ordered write-then-index sequence (lift the existing helpers out
+  of `plugin_api.py`; do not reimplement them);
+- the name allocator (§6);
+- the original-snapshot store (§7);
+- the sidecar sweep for one skin.
+
+Both halves import it, and **the lock is a file lock**, not a `threading.Lock`, so two
+module instances — and two processes — serialise correctly. `plugin_api.py` keeps its
+routes and its FastAPI exceptions and delegates the store work. `register()` still imports
+nothing from `dashboard/`.
+
+## 4. Tools and their contract
+
+**`chroma_theme`** — create, edit in place, or apply.
 
 ```
-name*            string   title shown in the grid ("Alpine Morning")
+name*            string   label shown in the grid ("Alpine Morning")
 description      string   one line, shown on the card
-mode             enum     "dark" | "light" | "both"   default "both"
+mode             enum     "dark" | "light" | "both"  default "both"  (a generation choice; the file always carries both palettes)
 background*      hex      base surface
 accent*          hex      brand colour
 secondary        hex      optional second accent
 foreground       hex      optional explicit ink
-tokens           object   optional exact overrides for any Hermes token
-base             string   optional existing skin to layer over (name or slug)
+pack             enum     one of the seven pack ids, default "studio"
+category         string   existing title or id, or a new title to create
+energy           integer  0-5, default 2
+base             string   existing skin to layer over (name or slug)
 in_place         boolean  default false — true edits `base` itself
-category         string   existing category title or id, or a new title to create
 apply            boolean  default true; false only saves
 ```
 
-**`chroma_gallery`** — `action: list | categories | apply | revert | delete | off`,
-plus `name`. `categories` returns `{id, title, count}` so the model can *suggest* a
-category from what exists instead of inventing one. `revert` restores a skin to its
-original (see §6). Listing returns `{name, slug, source, mode, category, description}`.
+**`chroma_gallery`** — `action: list | categories | apply | revert | delete`, plus `name`.
+`categories` returns `{id, title, count}` so the model can suggest from what exists.
+`delete` routes through the same function as the UI, so it keeps the active-skin refusal
+(`409`, `docs/SPEC.md:63`) and the move to `_trash/`.
 
+## 5. Delivery — never mistake a socket for a result
 
-### 2. Palette engine — `chroma/dashboard/palette.py` (pure, no I/O)
+`emit_to_session` returns `True` when a live viewer took the frame, `False` otherwise, and
+raises `ValueError` on an empty id (`plugin_events.py:96-111`). It does **not** report that
+anything applied. Aether treats `True` as delivered and skips its pending slot, which
+loses the theme when the window is open but the pane is unmounted.
 
-Input: 2–4 seeds. Output: a complete Hermes token set for each requested mode, plus a
-list of adjustments made.
+Our contract:
 
-- Convert with OKLab/OKLCH (we already depend on nothing new; implement in ~150 lines).
-- Floors: body text ≥ 7:1, secondary text ≥ 4.5:1, accent ≥ 3:1 against background,
-  4.5:1 against a secondary surface.
-- If the background is mid-tone, move its lightness with hue kept, exactly as Aether's
-  `_settle_background` does, and say so.
-- Derive role tokens: `ui_text`, `banner_dim`, `ui_border`, `status_bar_bg`, `prompt`,
-  `shell_dollar`, `ui_ok`, `ui_warn` (never red — warning is amber), `ui_error`,
-  `ui_tool`, `response_border`, `input_rule`, plus background and `ui_accent`.
-- Light and dark are derived independently: a "both" skin must be legible in both modes.
+1. Write the skin through the ordered write (§3).
+2. Record a pending entry in the sidecar (`pending.json`), **always**, keyed by profile.
+   Not a renderer key: the renderer's `chroma-*` key set stays at ten
+   (`docs/SPEC.md:114-124`).
+3. Emit `plugin.chroma.skins.changed` **only** when `session_id` is a non-empty string,
+   and never let the boolean decide whether the work is finished.
+4. The pane fetches pending over the REST API on mount and on the event, applies with the
+   existing `handThemeToProvider` (`plugin.template.js:2403`), then acks. The ack is
+   idempotent, because two windows can take one frame.
+5. The handler lives at **module scope**, not inside the pane, so a closed pane cannot
+   swallow the event; the pane re-reads its store from the same fetch.
+6. **Profile scope.** The apply targets the profile that asked, and the tool path issues
+   no `config.set` broadcast — the deferred decision at
+   `docs/PLANS/CHROMA-IMPLEMENTATION.md:397-401` stands. A negative test proves a second
+   profile is not repainted.
 
-### 3. Name allocation — never a 409
+## 6. Naming — the plugin allocates, always
 
-`slugify(name)`; if the slug is taken, append `-002`, `-003` … and record the label as
-given. Reuse and extend `_free_duplicate_name` (`plugin_api.py:2399`) so agent and manual
-paths cannot diverge. Case-insensitive comparison, Unicode-normalised (NFKC), 64-byte cap
-on the slug. The Captain's rule holds: *the plugin names the skin, the user does not get
-stuck.*
+- Slug from the label: strip, lower, NFKC-normalise, `[a-z0-9-]`. The cap is 64
+  **characters** (`MAX_SKIN_NAME_CHARS = 64`, `plugin_api.py:530`, checked at `:645`).
+- `CORE_NAMES` (15 built-ins, `plugin_api.py:512-519`) is refused with `409` at `:866-867`.
+  The label may be "Dracula"; the slug is never `dracula` — the allocator grants
+  `dracula-2`.
+- The allocator keeps the existing contract — `base`, then `base-2` … `base-50`, then a
+  named `422` (`plugin_api.py:2396-2420`) — moved into the store module so the agent and
+  duplicate paths share it. It also mints the per-mode transports (`_mint_owned_pair`,
+  `:2481`), or a "both" skin ships half-made.
+- One label rule everywhere: a label already used by any skin gets ` (custom)` appended; a
+  label never collides with a shipped or user label (`scripts/check-packs.py:96-100`).
 
-### 4. Provenance
+## 7. Fallback — reverting to the original
 
-Index record gains `source: "agent" | "ui"`, `agent_skill: "chroma:theme-design"`,
-`based_on`, `created_at`. The pane shows a "Made with Hermes" badge and offers
-**Edit** and **Duplicate** like any other skin. Nothing about an agent skin is second
-class, and nothing about it is hidden.
-
-### 5. Delivery
-
-1. Backend writes the skin and updates the index (atomic, existing path).
-2. `ctx.emit_to_session(session_id, "skins.changed", {action: "created", name})`.
-3. Desktop `ctx.onEvent('plugin.chroma.skins.changed', …)` refreshes its store, then
-   applies with the existing `handThemeToProvider(name, mode)` — no new apply path.
-4. If no Desktop is viewing: park `{action, name}` in a pending slot; the pane applies it
-   once on next mount and acks. Same contract as Aether, different store.
-5. Tool result tells the model exactly what happened and what moved ("dark body text
-   #8a8a8a → #c9c9c9 to reach 7:1"), so it can report honestly.
-
-### 6. Fallback — reverting to the original
-
-An edit that cannot be undone is a trap, and the Captain asked for in-place editing with
-a way back. So **every skin keeps its first state**, and one action restores it.
-
-| Skin kind | Where the original lives | What `revert` does |
+| Skin kind | Original lives | `revert` does |
 |---|---|---|
-| Owned skin (created by agent or UI, or a fork, or an imported pack skin) | `.chroma/_originals/<name>.yaml`, written **once**, on first modification, never overwritten | copy the snapshot back over the skin, re-register, re-apply, keep the category and provenance |
-| Shipped/preset skin (not ours) | it is the shipped file; edits live as an override record | delete this skin's override entry, so the shipped file shows again |
-| Skin with no snapshot and no override | nothing to do | refuse: `{ok:false, error:"nothing to revert to"}` — never invent a state |
+| Owned skin (agent, fork, import) | `.chroma/_originals/<name>.yaml`, written once on first modification, never overwritten | restores it, re-registers, re-applies, keeps category and provenance |
+| Shipped/preset skin | the shipped file; edits are an override record | drops this skin's override, so the shipped file shows again |
+| Nothing to restore | — | refuses: `nothing to revert to` |
 
-Rules that make this safe:
+1. **Snapshot before write, same operation.** A crash between them leaves an unused
+   snapshot; it never leaves a lost original.
+2. **A snapshot is never overwritten** — three edits, revert, and the first state returns.
+3. **The snapshot follows the skin:** rename moves it, delete sweeps it, `purge_trash`
+   sweeps orphans. This is why V2.2 §3 (one sweep function) is a prerequisite.
+4. **Two verbs in the pane:** *Undo* steps back one change; *Revert* goes to the first
+   state. The UI says which is which.
+5. **The tool can revert** — `chroma_gallery {action:"revert", name}` — which is what makes
+   repeated in-place redesign safe for a model.
 
-1. **Snapshot before write, in the same operation.** Read the current file, write the
-   snapshot with the same atomic helper, then write the new skin. A crash between the two
-   leaves an unused snapshot, which is harmless; it never leaves a lost original.
-2. **Never overwrite a snapshot.** If `_originals/<name>.yaml` exists, the original is
-   already captured. A second edit must not replace the first state with the second.
-3. **The snapshot follows the skin.** Rename moves the snapshot with the file;
-   duplicate takes a copy only when the duplicate is itself first edited; delete sweeps
-   the snapshot, so no orphan sidecar is left behind.
-4. **The pane shows it.** "Revert to original" appears on an edited skin, beside the
-   existing Undo. Undo steps back one change; Revert goes to the first state. Both are
-   visible, and the difference is stated in the UI text.
-5. **The tool can do it, and says so.** `chroma_gallery {action:"revert", name}` restores
-   and reports what changed. This is what makes in-place editing safe for a model: the
-   agent may redesign a skin repeatedly and the user keeps a way home.
+## 8. Categories — suggest first, create when told
 
-### 7. Categories — suggest first, create when told
+1. `category` accepts a title or an id. A match assigns it.
+2. No match: the skin is written uncategorised and the result carries
+   `category_suggestion` — closest existing titles by token overlap, plus a proposed title
+   and id. The model offers them in one line.
+3. A new category is created only when the user accepts or asks, reusing
+   `create_category` (`plugin_api.py:2287`) so id rules, built-in refusals and the atomic
+   write match the UI. A slug collision gets a numbered id, never a `409`.
+4. The agent never invents a taxonomy silently.
 
-1. The tool takes `category` as a **title or an id**. An existing match assigns it.
-2. No match: the skin is written **uncategorised**, and the result carries a
-   `category_suggestion` block — the closest existing titles by token overlap, plus a
-   proposed new title and id. The model offers them to the user in one line.
-3. `create_category: true` (or an explicit "make a category called X" from the user)
-   creates it, reusing `create_category` (`plugin_api.py:2287`) so the id rules, built-in
-   refusals and atomic write are the same as the UI's. A slug collision gets a numbered
-   id, never a 409.
-4. The agent never silently invents a taxonomy: a new category is created only when asked,
-   or when the suggestion is accepted.
+## 9. The skin record — the whole contract, not a subset
 
-### 8. Refusals, not surprises
+A skin is not a colour list. `scripts/check-packs.py:40-51,96-159` and
+`docs/THEME-PACK-CREATION.md:39-67` require, per skin:
 
-- Unparseable or missing seed → `{ok: false, error, hint}`, nothing written.
-- A requested token that would break legibility → accepted, then corrected upward, and
-  **reported** as an adjustment. Silent correction is a lie; a hard refusal is a dead end.
-- Agent-authored name that matches a shipped skin → allowed (it is a new skin), labelled
-  `Name (custom)` so the grid never shows two identical labels.
-- Rate limit: 20 agent skins per hour per profile; above that, refuse with a hint. A model
-  in a loop must not fill the store.
+- `schema_version: 2`, `design_spec: v2`, a unique `label`, a `description`;
+- `colors`, `light_colors`, `dark_colors` — all three, `#rrggbb`, both palettes present
+  (a light-only or dark-only skin is not a skin, `THEME-PACK-CREATION.md:47-50`);
+- the ten v2 surface tokens in each palette;
+- `pack` from the seven ids, `category` from the taxonomy, both fonts, `energy`,
+  `provenance`;
+- one transport per polarity (`DELEGATEDAGENTS.md:247-255`).
 
-### 9. Skill — `chroma:theme-design`
+**Token count is 43, not 14.** `EDITABLE_SKIN_KEYS` (`plugin_api.py:1300-1344`) has 43
+entries; shipped skins carry 27–43 per mode; `THEME-PACK-CREATION.md:117-120` names the
+Desktop-readable subset. The palette engine derives the **whole** editable set. Omitted
+roles are not neutral: `hermes_cli/skin_engine.py:396` merges a skin over the *default*
+skin, so a missing token is the default skin's colour showing through a new theme — a bug
+shipped to every user of that skin.
 
-Registered from the plugin, shipped in `chroma/skills/theme-design/SKILL.md`. Contents:
-the 14 token roles, what each is for, house rules (never pure black on pure white;
-accent 3:1 minimum; warning is amber; do not recolour `ui_error` to anything but red),
-three worked examples, when to set `in_place: true` (only when the user names an
-existing skin and asks to change it), when to offer a category instead of inventing one,
-and "call `chroma_gallery` first when the user says 'another one like X'".
+## 10. Palette engine — where it runs, and why
 
-## Phases and acceptance
+`palette.py` must run in the **Python** half, because the tool handler is Python. The SDK's
+colour helpers (`hexToOklch`, `oklchToHex`, `contrastRatio`, `maxChroma`) are JavaScript
+exports (`apps/desktop/src/sdk/index.ts:1933-1939`) and cannot be imported there.
+`docs/TASKS.md:13` prefers the SDK over a hand-rolled model; that preference cannot hold
+across the process boundary.
+
+**Decision, recorded:** implement OKLab/OKLCH and WCAG contrast in Python, stdlib only,
+and prove **parity with the SDK** — the same seeds through both paths land within a stated
+tolerance on the same token set. That test is the price of the second implementation, and
+it is cheaper than a half-supported feature.
+
+Rules: body text ≥ 7:1, secondary ≥ 4.5:1, accent ≥ 3:1 on the background and 4.5:1 on a
+secondary surface; a mid-tone background moves in lightness with hue kept, and the move is
+reported; light and dark are derived independently.
+
+## 11. Phases and acceptance
 
 | Phase | Work | Acceptance |
 |---|---|---|
-| P0 Seams | A no-op `chroma_ping` tool registered, `provides_tools` declared, `/chroma` echo command, skill registration | `hermes plugins validate chroma` PASSED with tools declared; the tool appears in a live session and answers |
-| P1 Palette | `palette.py` + property tests | Random seeds always yield a token set passing all floors; light and dark both legible |
-| P2 Builder | Skin record builder, name allocator, `_originals` snapshot store, index/source fields | Case, Unicode and collision cases never 409 and never duplicate a label; first edit writes exactly one snapshot |
-| P3 Tools | `chroma_theme`, `chroma_gallery`, `/chroma`, skill | Tool unit tests with a fake ctx: file written, index updated, event emitted, refusal paths clean; in-place edit, revert and category suggestion each covered |
-| P4 Delivery | Desktop event handler, pending slot, badge, Undo, Revert | Flow test: event → apply called with the right name; pending applies once on mount; Undo steps back one change; Revert returns the first state |
-| P5 Release | Docs, catalog description, CHANGELOG, version 2.12.0, catalog re-pin PR | All gates green; docs describe the tool and the skill; PR opened for the catalog |
+| P0 Seams | `chroma_store.py` extracted; a temporary `chroma_ping` tool registered with keywords; `provides_tools` declared; skill registered | `hermes plugins validate --json C:/DEV/hermes-theme-picker/chroma` ok; the tool answers in a live session; a registration test pins the keyword call |
+| P1 Palette | `palette.py` + parity tests against the SDK helpers | Random seeds pass every floor in both modes; parity within tolerance |
+| P2 Store | allocator, ordered write + rollback, `_originals`, sweep | Case/Unicode/core-name/collision cases never 409 and never duplicate a label; first edit writes exactly one snapshot; a second process cannot win the same name |
+| P3 Tools | `chroma_theme`, `chroma_gallery`, skill | Tool tests with a fake ctx: file, index, transports, event, refusal paths; in-place, revert, category suggestion |
+| P4 Delivery | module-scope handler, pending sidecar, ack, badge, Revert | Event applies the right name; pending clears once; a second profile is not repainted; a closed pane still receives; `regenerate.py` run and the built `plugin.js` committed |
+| P5 Release | docs (SPEC/ARCH/DISCLOSURE/PACK-CREATION), CHANGELOG, `2.12.0`, catalog re-pin PR | All gates green; catalog entry updated; `chroma_ping` removed |
 
-## Test plan (the part that decides whether this works)
+**Catalog entry, P5, enumerated** (upstream `plugin-catalog/README.md:270-275` requires a
+version/image/SHA re-pin in one PR): new 40-hex SHA, `version: "2.12.0"`,
+`capabilities.provides_tools: [chroma_theme, chroma_gallery]`, a rewritten description and
+the "no agent tools" disclosure, re-pinned image and screenshot URLs, and
+`requires_hermes` matching `chroma/plugin.yaml:41`. Separate PR from any code change.
 
-- **Unit:** palette floors, name allocation, token validation, refusal messages.
-- **Reversibility:** edit an owned skin three times, revert, assert the file matches the
-  first state byte-for-byte and the snapshot is still the first state, not the third.
-  Rename an edited skin and assert the snapshot moved; delete it and assert no snapshot
-  survives. Revert a never-edited skin and assert a clean refusal.
-- **Contract:** every tool schema is valid JSON Schema and every declared tool is
-  registered (the admission gate already diffs this).
-- **Integration:** fake `ctx` harness — call the handler, assert skin file, index entry,
-  `source`, emitted event payload.
-- **Desktop:** fake host — dispatch `plugin.chroma.skins.changed`, assert the pane
-  refreshes and calls the provider with the new name, and that a second identical event
-  does not double-apply.
-- **E2E (manual, recorded):** in the real Desktop, ask for three different looks
-  (dark, light, both), confirm the card, the badge, the applied result, the Undo, then
-  edit the skin in the pane and re-apply.
+## 12. Findings folded into this revision
 
-## Risks
+| Finding | Change |
+|---|---|
+| Two module instances → false `_INDEX_LOCK` | §3 store module with a file lock |
+| Importing `plugin_api` breaks the admission probe | §3, per `chroma/__init__.py:26-30` |
+| Emit `True` is a socket ack, not an apply | §5 pending always written |
+| Empty `session_id` raises | §5 guard |
+| `CORE_NAMES` refuses built-ins with 409 | §6 allocator |
+| "14 tokens" was wrong | §9 — 43 editable keys, 27–43 per shipped skin |
+| `plugin_validate` diffs names only | §2; P0 acceptance rests on a live call |
+| `register_tool` positional binding | §2 keywords only; P0 pins it |
+| `host.onEvent('skin.changed')` is a core event | §2 uses `ctx.onEvent` at module scope |
+| Allocator suffix, limit, case handling | §6 |
+| Pending had no transport | §5 sidecar `pending.json` + REST + idempotent ack |
+| New module outside the dependency gate | P0/P1 extend `tests/test_dependency_contract.py` |
+| Hand-rolled colour model vs `docs/TASKS.md:13` | §10 decision + parity tests |
+| Desktop apply reopens the profile-pin race | §5.6 scope + negative test |
+| Eleventh renderer key | §5.2 pending in the sidecar; ten keys unchanged |
+| `mode` vs pack rules | §4/§9 both palettes always, per-mode transports |
+| Skin record underspecified | §9 |
+| `source` already means chroma/orphan | use `author`/`created_by`, not `source` |
+| Generated build, test location, package count | P4 acceptance runs `regenerate.py`; tests stay in root `tests/`; `check-package.py` re-baselined |
+
+## 13. Test plan
+
+- **Unit:** palette floors; SDK parity; allocator; token validation; refusals.
+- **Store:** two processes racing one name; crash between write and index; a snapshot never
+  overwritten; sweep leaves no sidecar.
+- **Contract:** every tool schema is valid JSON Schema; every declared tool registers with
+  keywords; `validate --json` ok.
+- **Integration:** fake ctx — file, index, transports, event payload, `apply:false`,
+  no-`session_id`, revert, category suggestion.
+- **Desktop:** fake host — dispatch `plugin.chroma.skins.changed`; assert refresh + apply;
+  a duplicate event does not double-apply; a second profile is untouched.
+- **Reversibility:** edit three times, revert, assert the file matches the first state and
+  the snapshot is still the first state; rename an edited skin and revert; delete and
+  assert no snapshot survives.
+- **E2E (recorded):** dark, light and both; the badge; Undo; Revert; the category
+  suggestion accepted and refused.
+
+## 14. Risks
 
 | Risk | Mitigation |
 |---|---|
-| The model writes illegible skins | Floors in code, not in the prompt; report every adjustment |
-| A tool that works only with a window open | Pending slot, tested by calling the handler with no session id |
-| Prompt injection through `name`/`description` | Sanitise to printable text, cap length, escape on render, never interpolate into HTML |
-| Two stores again | The tool writes through the same functions the REST routes use; no new store |
-| A snapshot stranded by a rename or delete | Snapshot moves and sweeps in the same operation as the file; `purge_trash` sweeps orphan snapshots |
-| Host rename of `THEMES_AREA` / `requestTheme` | Already feature-detected; add a boot assertion that logs once when a seam is missing |
-| Scope creep into scenes | Named as a non-goal; a scene request is answered "Chroma makes skins, not backdrops" |
+| Illegible skins | floors in code; every adjustment reported |
+| A tool that needs an open window | pending sidecar, tested with no `session_id` |
+| Prompt injection via `name`/`description` | printable-only, length caps, escaped on render |
+| Two stores again | one store module, file lock, no new store |
+| Host seam renamed | feature-detect + a boot assertion that logs once |
+| Scope creep into scenes | named non-goal |
 
-## Decided by the Captain (2026-11-28)
+## 15. Decisions on record
 
-1. **In-place editing is allowed**, and the agent may redesign a skin as often as the user
-   asks. Safety comes from §6: every skin keeps its first state and one action restores it.
-2. **The agent suggests a category, and may create one.** A suggestion is offered from the
-   existing set; a new category is created when the user accepts or asks for it (§7).
-3. Version labels: V2.2 = 2.11.0, V2.3 = 2.12.0. Tag `v2.10.2` marks the merged commit.
+1. In-place editing is allowed; safety comes from §7 (revert to the original).
+2. The agent suggests a category and may create one on acceptance (§8).
+3. Version labels: V2.2 = 2.11.0, V2.3 = 2.12.0; `v2.10.2` tags the merged commit.
 
-## Open question
+## 16. Open question
 
-1. Is a `/chroma` slash command wanted at all, or is chat enough?
+Is a `/chroma` slash command wanted (`/chroma list`, `/chroma alpine-morning`), or is chat
+enough? Deferred to P5 either way.
