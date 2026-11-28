@@ -5652,7 +5652,7 @@ function ThemePicker() {
         kind: 'info',
         message: localOnly
           ? 'Removed local-only import ' + name + ' from this Desktop'
-          : (result && result.deleted ? 'Deleted ' + name + ' (recoverable from the Chroma trash)' : 'Removed the record for ' + name)
+          : (result && result.deleted ? 'Deleted ' + name + ' (files kept in skins/.chroma/_trash/)' : 'Removed the record for ' + name)
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -6276,7 +6276,7 @@ function ThemePicker() {
         kind: 'info',
         title: 'Pack deleted',
         message: withSkins ? ('Removed ' + slugName + ' and ' + removed + ' skin(s)') : ('Removed the ' + slugName + ' record'),
-        detail: withSkins ? 'The skins went to the Chroma trash.' : 'The skins themselves were left untouched.'
+        detail: withSkins ? 'The skins moved to skins/.chroma/_trash/.' : 'The skins themselves were left untouched.'
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })

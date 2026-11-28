@@ -36,8 +36,8 @@ A theme picker plugin for [Hermes Desktop](https://github.com/NousResearch/herme
 - **Import what you already use.** TweakCN presets and VS Code colour themes convert
   into skins, with every text role checked against its background at 4.5:1.
 - **Packs in and out.** Export a selection as a pack and import it elsewhere. Deletes
-  move to a trash you can restore from, and a global cap refuses runaway imports with a
-  clear message instead of filling the disk.
+  move files to `skins/.chroma/_trash/` instead of removing them, and a global cap refuses
+  runaway imports with a clear message instead of filling the disk.
 
 <p align="center">
   <img src="docs/palette-strip.svg" alt="Twelve bundled skins, each shown once in its dark palette" width="100%">
@@ -105,7 +105,7 @@ Full, code-cited evidence is in [`docs/DISCLOSURE.md`](docs/DISCLOSURE.md).
 - **Gateway and files:** the chosen skin goes through
   `config.set('skin', …)`, a host RPC. With the optional backend installed,
   skin YAML and a `.chroma/` index live under `HERMES_HOME/skins/`; deletes
-  move files to a recoverable trash, and only `POST /trash/purge` unlinks.
+  move files to `skins/.chroma/_trash/`, and only `POST /trash/purge` unlinks.
   A repo-local `skins-v2/` catalogue is a build input, not a runtime write.
 - **Nothing else:** no agent tools, hooks or middleware, no credentials, no
   shell or child process started by the plugin (optional install helpers are

@@ -73,10 +73,15 @@ Ordered by user impact, not by ease.
    degrade rather than throw when absent or renamed.
 7. **UX flows that dead-end.** Applying a card, previewing, editing, resetting,
    deleting, importing, exporting, switching profile, switching mode. **One is already
-   known:** the delete notice promises the skin is *"recoverable from the Chroma trash"*
-   (`:5655`), and no restore or purge surface exists — `POST /trash/purge` is a route with
-   zero UI callers (`grep trash/purge` in the template → nothing). Either the promise gets a
-   control or the sentence gets a path; silence is the failure.
+   known and CLOSED 2026-11-29:** the delete notice promised the skin was *"recoverable
+   from the Chroma trash"* (`:5655`), and no restore or purge surface exists — `POST
+   /trash/purge` is a route with zero UI callers (`grep trash/purge` in the template →
+   nothing). **Captain's decision, 2026-11-29: reword, not a control.** The notice now names
+   the folder (`files kept in skins/.chroma/_trash/`), the pack-delete detail does the same
+   (`:6279`), and `README.md` lost both "a trash you can restore from" phrasings. A message
+   may promise only what a control can do; naming the path is the smaller, truer fix.
+   **The general rule stays in R5's brief:** every notice is checked against the controls
+   that exist.
 8. **Docs and spec drift.** `AGENTS.md` §3.4 and `DELEGATEDAGENTS.md:91-96` both still
    describe the retired `hermes-boot-*` writes, which the code has not done since
    2026-11-15; `requires_hermes` may be lower than the code needs. The *contract* is
@@ -98,7 +103,7 @@ output file under `docs/REVIEWS/v2.2/`.
 | R2 Atomicity & concurrency | every write path, `_atomic_write_text`, index writes, trash | death-window table, race list |
 | R3 Identity & naming | `_free_duplicate_name`, rename, import, pack member names | collision table incl. case/Unicode/length |
 | R4 Desktop lifecycle | `plugin.js` mount/unmount, listeners, timers, observers | leak list, stale-closure list |
-| R5 UX walkthrough | every flow as a hostile user, with screenshots — including what each message promises and whether a control can act on it (trash restore, purge, the CLI badge, the mode toggle) | defects with reproduction steps |
+| R5 UX walkthrough | every flow as a hostile user, with screenshots — including what each message promises and whether a control can act on it (the CLI badge, the mode toggle, the delete and pack-delete notices) | defects with reproduction steps |
 | R6 Docs & spec | README, SPEC, ARCH, DISCLOSURE, AGENTS, DELEGATEDAGENTS, CHROMA-PACKS, catalog yaml. Known stale: `CHROMA-PACKS.md:25,178-179` says user categories are not editable — they are, since the E4 routes | mismatch table, version claims |
 | R7 Gate debt | rigour pin (`ci.yml:277-299`), `docs/TASKS.md:49-50` open complexity findings, file-size debt, coverage | the exact pin delta any change will cause, and which debt is worth paying now |
 
