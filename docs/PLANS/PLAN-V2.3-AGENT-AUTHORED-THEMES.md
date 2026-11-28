@@ -2,8 +2,9 @@
 
 **Status:** planned, not started. **Depends on:** V2.2 exit (a hardened base).
 **Next release carrying this work:** `2.12.0` (label "V2.3").
-**Revised 2026-11-28** after a feasibility audit against the live host and code. Every
-finding is folded below; §12 records what changed and why.
+**Revised 2026-11-28** after a feasibility audit against the live host and code, then a
+second pass against the host delta and the official plugin docs. Every finding is folded
+below; §12 records what changed and why.
 
 ## Intent
 
@@ -53,6 +54,23 @@ pane — because it *is* every other skin.
 
 `host.onEvent('skin.changed')` (`plugin.template.js:3022`) is a **core** event, not this
 mechanism; the plan does not rely on it.
+
+**Host state at plan time (measured 2026-11-28).** The host checkout is `8fc0374`, detached at
+tag **`v0.23.4`**; **`v0.23.5` = `a428f53`** was released the same day. The theming surface did
+not move: `apps/desktop/src/themes/` has no commit since 2026-10-28, and
+`hermes_cli/skin_engine.py` none since 2026-10-25 — no schema change, no new token, no
+persistence hook, and `THEMES_AREA` still resolves only through `contributedThemes()`. The
+plugin API we call is byte-identical (`register_tool`, `register_command`, `register_skill`,
+`register_rpc`, `emit_to_session`: same parameter lists). Seven `ctx` methods were added since
+2026-11-15; this plugin calls none of them. **So nothing here needs re-verification — and the
+one thing that has not improved is the gap we design around:** a contributed theme still
+cannot resolve at boot, so §5's hand-off plus pending sidecar remains the only path.
+
+**Tool handler rules (official docs, `/docs/developer-guide/plugins`).** The handler signature
+is `def handler(args: dict, **kwargs) -> str`; it **returns a JSON string for success and for
+error alike**, and **never raises** — every exception is caught and returned as error JSON.
+Hermes injects `task_id`, `session_id`, `conversation_id`, `user_task`, `parent_agent` and
+forwards only the names in the signature, so `**kwargs` is how `session_id` reaches §5.
 
 ## 3. Process boundary — the constraint that shapes the design
 
@@ -122,7 +140,9 @@ Our contract:
    Not a renderer key: the renderer's `chroma-*` key set stays at ten
    (`docs/SPEC.md:114-124`).
 3. Emit `plugin.chroma.skins.changed` **only** when `session_id` is a non-empty string,
-   and never let the boolean decide whether the work is finished.
+   and never let the boolean decide whether the work is finished. **Feature-detect first:**
+   an owner that serves plugin methods lists `plugin-rpc-v1` in `runtime.describe`'s
+   `capabilities` — with no capability, skip the emit and rely on the pending sidecar alone.
 4. The pane fetches pending over the REST API on mount and on the event, applies with the
    existing `handThemeToProvider` (`plugin.template.js:2403`), then acks. The ack is
    idempotent, because two windows can take one frame.
@@ -224,11 +244,15 @@ reported; light and dark are derived independently.
 | P4 Delivery | module-scope handler, pending sidecar, ack, badge, Revert | Event applies the right name; pending clears once; a second profile is not repainted; a closed pane still receives; `regenerate.py` run and the built `plugin.js` committed |
 | P5 Release | docs (SPEC/ARCH/DISCLOSURE/PACK-CREATION), CHANGELOG, `2.12.0`, catalog re-pin PR | All gates green; catalog entry updated; `chroma_ping` removed |
 
-**Catalog entry, P5, enumerated** (upstream `plugin-catalog/README.md:270-275` requires a
-version/image/SHA re-pin in one PR): new 40-hex SHA, `version: "2.12.0"`,
-`capabilities.provides_tools: [chroma_theme, chroma_gallery]`, a rewritten description and
-the "no agent tools" disclosure, re-pinned image and screenshot URLs, and
-`requires_hermes` matching `chroma/plugin.yaml:41`. Separate PR from any code change.
+**Catalog entry, P5, enumerated.** The rule is `/docs/developer-guide/plugins/catalog-submission`
+("Updating your entry"), plus "SHA bumps are new PRs" — **not** `plugin-catalog/README.md:270-275`,
+which is the delisting section (earlier draft cited it wrongly). The PR carries: new 40-hex SHA,
+`version: "2.12.0"`, `capabilities.provides_tools: [chroma_theme, chroma_gallery]`, a rewritten
+description, the disclosure prose, re-pinned image and screenshot URLs, and `requires_hermes`
+matching `chroma/plugin.yaml:41`. **Disclose what rule 6 does not cover:** rule 6 lists tools,
+hooks, middleware and env vars — so the **skill name** and the **event names**
+(`plugin.chroma.skins.changed`) go in the README and the PR body by hand, under rule 13's
+prose requirement. Separate PR from any code change.
 
 ## 12. Findings folded into this revision
 
@@ -253,6 +277,10 @@ the "no agent tools" disclosure, re-pinned image and screenshot URLs, and
 | Skin record underspecified | §9 |
 | `source` already means chroma/orphan | use `author`/`created_by`, not `source` |
 | Generated build, test location, package count | P4 acceptance runs `regenerate.py`; tests stay in root `tests/`; `check-package.py` re-baselined |
+| Handler may raise in the naive reading | §2: returns JSON for success AND error, never raises, `**kwargs` for `session_id` |
+| No way to know plugin RPC exists | §5.3 feature-detects `plugin-rpc-v1` in `runtime.describe` |
+| Catalog citation pointed at the delisting section | §11 corrected; disclosure extended to the skill and event names |
+| Host delta assumed to matter | §2 measured: theming unchanged, plugin API byte-identical, seven unused `ctx` additions |
 
 ## 13. Test plan
 

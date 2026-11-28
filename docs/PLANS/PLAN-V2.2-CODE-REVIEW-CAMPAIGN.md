@@ -1,7 +1,9 @@
 # Campaign — V2.2: comprehensive code review and bug-fix pass
 
-**Status:** planned, not started. **Baseline:** `v2.10.2` (`c4c2382`), merged into
-`NousResearch/hermes-agent` at `f84f893`, shipped in canary `v0.23.4`.
+**Status:** planned, not started. **Baseline:** `v2.10.2` (`c4c2382`), in the catalog at
+`8c1218683f`/`47d4739923`, re-pinned to 2.10.2 at `3a3fabfeaa`, shipped in canary `v0.23.4`.
+*(Corrected 2026-11-28: an earlier draft named `f84f893` as the catalog merge. That commit is
+"chore: map contributor email for TobiasDraven" — nothing to do with us.)*
 **Next release carrying this work:** `2.11.0` (label "V2.2").
 
 ## Why this campaign, and why now
@@ -34,6 +36,7 @@ else in V2.2 changes behaviour only to correct it.
 | `scripts/check-host-classes.py` | 7 sheets, 134 classes, 0 missing |
 | `hermes plugins validate chroma` | PASSED |
 | CI | 5 jobs pass. The `rigour` job passes **against a pinned finding set** (`ci.yml:277-299`), not because the code is clean. |
+| Host checkout | `8fc0374`, detached at tag **`v0.23.4`**; `v0.23.5` = `a428f53` released 2026-11-28. The checkout's `origin/main` is 17k commits stale, so **a grep of this tree cannot see current main** (2026-11-28). |
 
 Re-measure at campaign start and record the numbers in `docs/REVIEWS/v2.2-baseline.md`.
 A count from a doc is not a baseline (see MEMORY: GATE-COUNTS-ROT).
@@ -61,11 +64,19 @@ Ordered by user impact, not by ease.
 5. **Token validation and legibility.** A skin that writes but cannot be read is a bug we
    ship to every user of that skin: unknown tokens, non-hex values, missing required
    tokens, `light_colors` present but `colors` absent, contrast below 4.5:1 on body text.
+   **The contrast maths is not the gap** — `contrastRatio` (`plugin.template.js:238`),
+   `ensureContrast` (`:248`), `ContrastChip` (`:4203`) and a CI job over every painted pair
+   (`ci.yml:129-204`) all exist. The gap is **enforcement**: a user edit or an import with a
+   3:1 body text saves silently, and only the editor's chip disagrees (verified 2026-11-28).
 6. **Host drift.** Hermes is `>=0.22.2` for us, `0.23.x` in canary. Every host seam we
    use (`THEMES_AREA`, `requestTheme`, `useTheme`, `config.set`, `host.onEvent`) must
    degrade rather than throw when absent or renamed.
 7. **UX flows that dead-end.** Applying a card, previewing, editing, resetting,
-   deleting, importing, exporting, switching profile, switching mode.
+   deleting, importing, exporting, switching profile, switching mode. **One is already
+   known:** the delete notice promises the skin is *"recoverable from the Chroma trash"*
+   (`:5655`), and no restore or purge surface exists — `POST /trash/purge` is a route with
+   zero UI callers (`grep trash/purge` in the template → nothing). Either the promise gets a
+   control or the sentence gets a path; silence is the failure.
 8. **Docs and spec drift.** `AGENTS.md` §3.4 and `DELEGATEDAGENTS.md:91-96` both still
    describe the retired `hermes-boot-*` writes, which the code has not done since
    2026-11-15; `requires_hermes` may be lower than the code needs. The *contract* is
@@ -87,8 +98,8 @@ output file under `docs/REVIEWS/v2.2/`.
 | R2 Atomicity & concurrency | every write path, `_atomic_write_text`, index writes, trash | death-window table, race list |
 | R3 Identity & naming | `_free_duplicate_name`, rename, import, pack member names | collision table incl. case/Unicode/length |
 | R4 Desktop lifecycle | `plugin.js` mount/unmount, listeners, timers, observers | leak list, stale-closure list |
-| R5 UX walkthrough | every flow as a hostile user, with screenshots | defects with reproduction steps |
-| R6 Docs & spec | README, SPEC, ARCH, DISCLOSURE, AGENTS, DELEGATEDAGENTS, catalog yaml | mismatch table, version claims |
+| R5 UX walkthrough | every flow as a hostile user, with screenshots — including what each message promises and whether a control can act on it (trash restore, purge, the CLI badge, the mode toggle) | defects with reproduction steps |
+| R6 Docs & spec | README, SPEC, ARCH, DISCLOSURE, AGENTS, DELEGATEDAGENTS, CHROMA-PACKS, catalog yaml. Known stale: `CHROMA-PACKS.md:25,178-179` says user categories are not editable — they are, since the E4 routes | mismatch table, version claims |
 | R7 Gate debt | rigour pin (`ci.yml:277-299`), `docs/TASKS.md:49-50` open complexity findings, file-size debt, coverage | the exact pin delta any change will cause, and which debt is worth paying now |
 
 Each lane ends with `APPROVE` or a numbered findings list with severity. Findings must be
