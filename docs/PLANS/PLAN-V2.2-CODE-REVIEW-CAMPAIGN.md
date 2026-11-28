@@ -237,8 +237,10 @@ lifecycle closes in the release that precedes agent authoring.
   regenerated `plugin.js` is never edited by hand.
 - **Scope creep** into features. Counter: V2.3 owns the features; V2.2 rejects them by
   name. V2.4 (`PLAN-V2.4-FEATURE-RELEASE.md`) owns the feature set the Captain approved on
-  2026-11-28 — the `/chroma` command, seed derivation, randomise, search and legibility
-  filter, bulk operations, and completed VS Code/CSS import.
+  2026-11-28 and finished on 2026-11-29 — `/chroma`, seed derivation, randomise and
+  variations, legibility/category filters, bulk operations, importer fidelity and a file
+  picker, a share card and link, image → palette, and tint/value adjustment with accent
+  precedence. Nine features, five phases.
 - **Stage 3 growing.** Counter: two routes and one modal, listed line by line above; a
   request for reorder-by-drag or per-category colour is a V2.4 answer, not a V2.2 one.
 - **Gate debt silently repinned.** Counter: R7 reports the pin delta, and the fix owner

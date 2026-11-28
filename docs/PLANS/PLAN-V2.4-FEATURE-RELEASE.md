@@ -9,6 +9,11 @@ than normal, carrying every feature we judged worth building.
 a full inventory of the shipped tree, and prior art. The inventory proved parts of the first
 draft wrong; §Corrections lists every change. Read that section before the features.
 
+**Revised 2026-11-29 (third pass):** the Captain committed **F7, F8 and F9**, and the release
+is cut into **five phases** so each lands reviewable. F9 absorbs two entries the roadmap had
+parked (`CHROMA-ROADMAP.md:237-265`: tint/value adjustment, and accent-picker interop) — see
+the numbering note under the scope table.
+
 ## Intent
 
 By V2.3 a user can ask for a theme and get one. V2.4 makes the plugin worth *living in*: a
@@ -28,9 +33,14 @@ Verified in `chroma/desktop/plugin.template.js` before this revision was written
 | F6 is "VS Code / CSS import" | Five importers already ship: `tweakcnToDesktopTheme` `:648`, `windowsTerminalTheme` `:761`, `base16Theme` `:801`, `vsCodeTheme` `:921`, dispatching `parseImportedTheme` `:1013` | F6 is **importer fidelity and a file picker** — imports are paste-only (`pickOpenPath` never used). |
 | Bulk operations are missing entirely | "Export all" (`:6513`) and "save this filter as a pack" (`:6409`) exist; there is **no selection model** (`ThemeCard` `:5009`) | F5 stands, scoped to select → categorise / delete / export. |
 
-Two features join from the prior-art scout (§F7, §F8), and one already-deferred pair is named
-as a candidate (§F9). F7 and F8 are additive and independent: cut either without touching
-F1–F6.
+**All nine features are committed** (Captain, 2026-11-29). F7 and F8 come from the prior-art
+scout; F9 from `docs/TASKS.md:13-14` and `CHROMA-ROADMAP.md:237-265`, where both halves sat
+waiting on a decision this plan now records.
+
+**Numbering note, to stop a real confusion:** this plan's **F8** is *image → palette*. The
+roadmap's **F8** was *tint/value/brightness* and its **F9** was *accent-picker interop*. Both
+of those are this plan's **F9**. When these two documents are read together, the plan's
+number wins and the roadmap entry is cited by name.
 
 ## Scope, and the one thing each feature must not become
 
@@ -44,7 +54,7 @@ F1–F6.
 | F6 | Importer fidelity, and a file picker | a parser rewrite |
 | F7 | A share card, and a link that reproduces a skin | a hosted service |
 | F8 | Image → palette import | a colour-quantiser project |
-| F9 | *Candidate:* tint/value controls and accent-picker interop | driving the app's theming internals |
+| F9 | Tint/value controls, and accent-picker precedence | two writers of one appearance |
 
 ## Dependencies this plan refuses to duplicate
 
@@ -215,12 +225,48 @@ Prior-art scout: bypedroneres' media app derives a palette from an image (`app.j
 **Acceptance:** 20 varied images produce a legible palette from the suggested seeds; a 1×1
 image and a transparent PNG are refused with named reasons, not a crash.
 
-## F9 — Candidate, not committed
+## F9 — Tint, value and brightness, and accent-picker precedence
 
-`docs/TASKS.md:13-14` and `docs/PLANS/CHROMA-ROADMAP.md:237-265` already defer two features
-that belong to this release's theme: **tint/value/brightness controls**, and **accent-picker
-interop** (`setAccentOverride`, the pattern the official accent-picker plugin demonstrates).
-Both get cheaper once F2's engine exists. Confirm before build.
+Two entries the roadmap parked (`CHROMA-ROADMAP.md:237-265`), now one feature because they
+answer the same question: *who owns the appearance when two things want to change it?*
+
+**Why it matters:** "this one, but warmer" is the most common reaction to a palette, and today
+the answer is export, hand-edit, re-import.
+
+### F9a — Adjust a skin
+
+- Three controls on the open skin: **hue rotation** (tint), **value** (lightness), **brightness**
+  (chroma). Work in OKLCH so the three stay separable, then re-check `contrastRatio` on the
+  pairs that carry meaning (text on background, accent on chrome) and report any correction.
+- **The persistence decision, recorded:** an adjustment **creates a new owned skin**, through
+  the allocator, named from the source (`Alpine Morning (warm)`). It is **not** scratch state.
+  Reasons: work that vanishes on reload is not a feature; the allocator, rename, export and
+  trash already exist for owned skins; and a catalogue skin must never be mutated in place.
+  The source skin is recorded in `provenance.base` so the lineage is visible and revertible.
+- This is F2's engine with a different input: the *current* palette plus a delta, rather than
+  seeds. One code path, one set of floors.
+
+### F9b — Precedence against an accent override
+
+`setAccentOverride(hex)` tints the *active* theme instead of replacing it, and is deliberately
+not persisted — the official accent-picker plugin clears it in `onDispose`. Two writers of one
+appearance is the bug class this project keeps re-learning.
+
+**The rule, recorded:**
+
+1. **A skin apply is a whole-appearance write.** Chroma clears **any override it set** before
+   and after applying, and persists none. An override never outlives the action that set it.
+2. **Another plugin's override is never written or cleared by us.** If one is present, the
+   editor shows a one-line notice — *"tinted by another plugin"* — so a user who applies a skin
+   and sees different colours knows why. Reading `$accentOverride` is allowed; writing it is
+   not.
+3. **Chroma's own tint preview** (the F9a sliders' live view) uses the same override, and
+   clears it on close, on cancel, and on dispose. The editor is the only place it is set.
+4. **Test, not prose:** apply with an override set → override gone; dispose mid-preview →
+   override gone; a foreign override present → untouched, and the notice shown.
+
+**Not in scope:** driving the accent-picker plugin's internals. Every contact goes through the
+shared SDK surface, or does not happen.
 
 ## Documented surfaces we do not use, and the one that matters most
 
@@ -265,20 +311,24 @@ From the official plugin docs (2026-11-28) and the host tree at `8fc0374` (tag `
 
 ## Phases
 
-| Phase | Work | Gate before the next phase |
-|---|---|---|
-| P0 | `/chroma` over the existing tool functions | verbs work with the pane closed; no second apply path |
-| P1 | `POST /derive` + SDK preview + notes | 100-seed parity vs the SDK, floors held |
-| P2 | Randomise + variations through the allocator | 200 random palettes, zero violations; atomic batch |
-| P3 | Index `legibility`, category/mode/legibility filters, badge | 300-skin fixture; old-index upgrade once |
-| P4 | Bulk select and batch actions | the ineligible-member case changes nothing |
-| P5 | Importer fidelity + file picker | 23-theme corpus, no illegible output |
-| P6 | Share card, link, image import | round-trip byte-identical; refusals named |
-| P7 | Docs, CHANGELOG, `2.13.0`, catalog re-pin PR | full battery green; catalog re-pinned separately |
+Five phases, grouped by the surface a reviewer must hold in their head at once. Each feature
+inside a phase is its own commit; the phase is the gate.
 
-**Release train.** Each phase is its own commit with its own tests. One version bump at the
-end, one catalog PR. A bigger release is more features, not a bigger commit — a single diff
+| Phase | Features | Work | Gate before the next phase |
+|---|---|---|---|
+| **P1 — Command surface** | F1 | `/chroma` over the existing tool functions: current, `list`, apply, `revert`, `new` | Every verb works with the pane open and closed; exactly one apply path exists; a built-in name conflict is detected, not assumed |
+| **P2 — Authoring engine** | F2, F3, F8 | `POST /derive` + SDK preview + notes; randomise and variations through the allocator; image → seeds → derive | 100-seed route/SDK parity; 200 random palettes with zero floor violations; a variation batch is all-or-nothing; 20 images import legibly; a 1×1 and a transparent PNG are refused by name |
+| **P3 — Browse at scale** | F4, F5 | Legibility on the index, category/mode/legibility filters, card badge; multi-select and batch categorise/export/delete | 300-skin fixture: a filter returns in one frame, the legibility set matches an independent computation, an old index record upgrades once; a 50-skin batch with an ineligible member changes nothing |
+| **P4 — Interop** | F6, F7, F9 | Importer fidelity + file picker; share card + reproducing link; tint/value adjustment and accent precedence | 23-theme corpus with no illegible output; a refused file leaves the store byte-identical; a share link round-trips byte-identical; the four precedence tests pass (apply clears, dispose clears, foreign override untouched, notice shown) |
+| **P5 — Release** | — | Docs (SPEC, ARCH, DISCLOSURE, PACK-CREATION, README), CHANGELOG, `2.13.0`, catalog re-pin PR | Full battery green from a clean clone, counts against the baseline; `validate` PASSED; rigour pin moved in the same commit; catalog re-pinned in its own PR |
+
+**Release train.** One commit per feature, one gate per phase, one version bump and one
+catalog PR at the end. A bigger release is more features, not a bigger commit — a single diff
 of this size cannot be reviewed, and an unreviewed diff is not a release.
+
+**If a phase stalls,** the release ships without it and the phase moves to `2.13.1`. P3 and P4
+are the only phases that can be cut without breaking the rest: P1 is the entry point, P2 is
+what the others call, and P5 is the release itself.
 
 ## Gates (unchanged names, re-measured)
 
@@ -297,7 +347,9 @@ from this file.
 | Index schema drift | legibility computed on read once, written back, versioned on the record |
 | An importer that writes thin skins | 43 tokens derived, never eight mapped |
 | A share feature that becomes a service | payload only; no host, no fetch |
-| A release too big to review | one commit per phase; a stalled phase ships without the rest |
+| A release too big to review | one commit per feature, one gate per phase; a stalled phase ships without the rest |
+| Two writers of one appearance (F9) | precedence rule with four tests; we never write another plugin's override |
+| An adjustment that mutates a catalogue skin | it always creates an owned skin, with `provenance.base` recorded |
 
 ## Decisions on record
 
@@ -305,4 +357,9 @@ from this file.
 2. Every recommended feature is in V2.4, not spread across releases (Captain, 2026-11-28).
 3. The legibility **floors** are V2.3's engine rule and CI's gate; the **badge, the filter and
    the route** are V2.4's surface. One definition, three consumers.
-4. F7 and F8 are additive: cut either without touching F1–F6.
+4. F7, F8 and F9 are committed features, not candidates (Captain, 2026-11-29).
+5. V2.4 runs as **five phases**, grouped by surface (Captain, 2026-11-29).
+6. An adjustment creates a **new owned skin**, never scratch state, never an in-place edit of a
+   catalogue skin (F9a).
+7. **A skin apply is a whole-appearance write:** Chroma clears its own accent override and
+   never writes another plugin's (F9b).
