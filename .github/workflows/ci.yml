@@ -316,7 +316,11 @@ jobs:
               "hallucinated-imports | critical | Hallucinated Imports | chroma/desktop/plugin.js",
               "hallucinated-imports | critical | Hallucinated Imports | chroma/desktop/plugin.template.js",
               "inconsistent-error-handling | high | Inconsistent Error Handling | 5 files",
-              "phantom-apis | high | Phantom APIs | chroma/dashboard/plugin_api.py",
+              # The phantom-apis finding is os.fdopen on the mkstemp descriptor.
+              # It moved with the code into chroma_store.py when the store seam
+              # was extracted; os.fdopen exists, so the finding is adjudicated
+              # here rather than "fixed" by writing the temp file a worse way.
+              "phantom-apis | high | Phantom APIs | chroma/chroma_store.py",
               "promise-safety | high | Async & Error Safety Violation | chroma/desktop/plugin.js",
               "promise-safety | high | Async & Error Safety Violation | chroma/desktop/plugin.template.js",
               "promise-safety | high | Async & Error Safety Violation | scripts/analyse-palettes.py",
