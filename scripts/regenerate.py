@@ -843,19 +843,36 @@ def main() -> int:
     # decoding, and a CR-CR-LF template (Windows write_text translation) would turn
     # into a blank line after every line of the generated plugin.
     template_text = template.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    plugin = template_text.replace("__SKINS_DATA__", data)
 
     # Stamp the build number from VERSION, which is the package's own source of
     # truth. The panel shows BUILD_STAMP to the user, and a hand-maintained copy
     # drifted: a 2.9.1 build shipped inside a 2.9.2 tree because nothing tied the
     # two together. A missing VERSION leaves the template's value alone rather
     # than failing the build.
+    #
+    # The TEMPLATE carries the same literal, and test_build_sync holds the two to
+    # each other. Stamping only the OUTPUT left the source to be edited by hand at
+    # every release, and 2.11.1 shipped a tree where the build said 2.11.1 and its
+    # own template said 2.11.0 -- caught by the test, but a step a human can forget
+    # is a step that will be forgotten. Stamp the source too, so VERSION stays the
+    # only place a human writes this number.
     version_file = next(
         (path for path in (package_dir / ".." / "VERSION", script_dir.parent / "VERSION") if path.is_file()),
         None,
     )
     if version_file:
         version = version_file.read_text(encoding="utf-8").strip()
+        stamped_template = re.sub(
+            r"(?m)^const BUILD_STAMP = '[^']*'$",
+            f"const BUILD_STAMP = '{version}'",
+            template_text,
+            count=1,
+        )
+        if stamped_template != template_text:
+            template.write_text(stamped_template, encoding="utf-8", newline="\n")
+            template_text = stamped_template
+    plugin = template_text.replace("__SKINS_DATA__", data)
+    if version_file:
         plugin = re.sub(
             r"(?m)^const BUILD_STAMP = '[^']*'$",
             f"const BUILD_STAMP = '{version}'",

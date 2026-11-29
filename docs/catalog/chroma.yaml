@@ -37,7 +37,7 @@ tier: community
 category: desktop
 requires_hermes: ">=0.22.2"
 docs_url: https://github.com/TobiasDraven/chroma-for-hermes#readme
-version: "2.11.0"
+version: "2.11.1"
 image: https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/1e9582c8d064e9a208810fe9f518bcd6485c09bf/docs/catalog-banner.png
 screenshots:
   - https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/1e9582c8d064e9a208810fe9f518bcd6485c09bf/docs/screenshots/picker.png

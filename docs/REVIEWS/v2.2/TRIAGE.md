@@ -84,6 +84,8 @@ import path now uses belongs at its eight remaining call sites.
 | Stage 3 | category PATCH + reorder, one owner | queued behind B1a-2 | — |
 | B3 | gates: build currency, pin delta, KEEP/ADD/DROP | queued last | R7 names the delta |
 
+*(Snapshot of the stage-3 batches. Every later wave — stage 3, the pane HIGHs, and the two persona waves — is recorded in the sections below this one.)*
+
 Verified by me, not taken from the lane's report:
 - `groupImportPlan` reads `preview.skins` and seeds `choices` for every collision — and the
   backend really does answer `{name, status, resolved}` with `resolved = _free_slug(...)` on a
@@ -191,3 +193,44 @@ failed) and on `4699b4b` (six passed).
 
 Evidence: `chroma/dashboard/plugin_api.py:1865-1896`, `:1917-1923`, `:2716-2748`, `:3630-3664`,
 `:3741-3759`; tests at `tests/test_plugin_api.py:2255,2305,2322,2339,2348,2363`.
+
+## Wave B — persona review of `plugin_api.py`, 2026-11-29 — LANDED `af0257b`
+
+Five CODE-CORE specialists (basic tier) reviewed the backend AFTER the two adversarial rounds had closed ten defects, and were asked for what those rounds missed. Twelve claims. I verified eight against the live code before editing anything; four were real, one was refuted by the code itself, the rest are recorded below.
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | `purge_trash` counts from `st_mtime`, which `os.replace` preserves | **REAL, HIGH — fixed** | a skin authored a year ago and trashed a minute ago dies on the next sweep; the trash name already carries the moment of trashing |
+| 2 | `overrides.json` has no cross-instance lock | **REAL, HIGH — fixed** | whole-file RMW under a threading lock only, while the index and categories both take a byte lock for exactly this defect |
+| 3 | A light-only save moves the DARK palette | **REAL, HIGH — fixed** | `get_skin` displays `dark_colors or colors`; `put_skin` merged over `dark_colors or {}` |
+| 4 | `/categories/order` unbounded, O(n^2) under both locks | **REAL, MEDIUM — fixed** | `ids: list[str]` with no bound; `ids.count()` per entry inside `_index_lock` + file lock |
+| 5 | `delete_pack` writes the index before sweeping members | **REFUTED** | it sweeps under the lock with a `trashed_members` rollback journal, then writes. No change made. |
+| 6 | `_mint_owned_pair` runs without a journal | **accepted, not fixed** | a mint failure returns a 500 that says the edit landed and the transports did not. Truthful but not atomic; an orphan transport is recoverable and visible. Recorded here, not hidden. |
+| 7 | 500s can follow a committed write | **accepted, not fixed** | every such path names what committed and what did not, and `put_skin` rolls the file back on a failed index write. The message is the contract. |
+| 8 | `GET` paths repair ownership records | **accepted, not fixed** | `_ensure_owned_pairs` writes on a read path. It is idempotent and its failure is non-fatal; making it lazy is a design change, not a fix. |
+| 9 | No `fsync` before `os.replace` | **accepted, not fixed** | a power cut can lose the last write on any platform that does not journal. Out of scope for a theme editor; named so it is not a surprise. |
+| 10 | No bound on `label` / `description` / category `title` | **REAL, deferred to Wave C** | confirmed: no length check exists anywhere. A bundle can carry a multi-megabyte description into the YAML, the index and the pane. |
+
+Five tests, one per fix (T1-T5 in `WaveBRegressionTests`), each proven to fail first: with `plugin_api.py` reverted they are **5 failed / 0 passed**. File totals **211 passed, 6 subtests**.
+
+Lock order was checked after fix 2, because adding a lock can invert one: every `_sweep_skin_everywhere` call sits inside `_index_lock()`, and no path takes the overrides lock and then the index, so `_overrides_lock()` cannot deadlock the delete path.
+
+## Wave D — persona review of the pane diff, 2026-11-29 — LANDED `7b66e73`
+
+A second CODE-CORE round reviewed the pane fix as a diff. Its sharpest finding was the right one: the fix had introduced defects of its own.
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | The reset 404 is mislabelled as a missing palette | **REAL — fixed** | `'x' has no override to reset` matched the new "missing file" pattern, so Reset told the user to import a skin they already have |
+| 2 | The pack row lost its missing-skin names | **REAL — fixed** | the notice replaced the title, and the member list lives only in that title; its fields could also print "undefined" |
+| 3 | The export toast can say "Exported undefined skins" | **REAL — fixed** | `payload.count` was unguarded |
+| 4 | The schema note re-fires on every remount | **real, not fixed** | `schemaNoted` is a per-mount ref. The suggested remedy was `host.storage`, which appears nowhere in this pane — an unproven dependency, so it is not added on a reviewer's say-so. A per-session module flag is the candidate fix. |
+| 5 | Alive guards are "decoration": missing inside `refreshOwned`, `reportFailure`, `finally` | **partly refuted** | `refreshOwned` guards before `setOwned` and after its await, in the shipped code. React 18 makes a post-unmount setter a silent no-op, so the guards that matter sit before writes and notices. A diff-only reviewer cannot see the full file. |
+| 6 | Raw `e.message` is interpolated into `host.notify` | **accepted, not fixed** | every pane notice in this file does this, including the shipped ones. Changing it is a UX contract change with its own review, not a rider on this wave. |
+| 7 | The alpha hint should fire only on a committed value | **accepted, not fixed** | the hint already requires a valid 4- or 8-digit form; the remaining nit is cosmetic and would add state to a controlled field. |
+
+Three tests (T6-T8 in `pane-high-defects.test.mjs`), each proven to fail first: **3 failed / 0 passed** against the pre-fix build. Suite **345/345**. `regenerate.py` is idempotent and `plugin.js` is exactly what the template generates (sha256 77cdf23d, re-run stable).
+
+## Note on the two lane dispatches
+
+Both waves' code was correct, and both wrappers reported `FAILED` for one reason: I set `OC_EXPECT="REPORT"`, a phrase rather than a deliverable path, so the wrapper's own check failed after the work had landed. The lesson is in the skills: `OC_EXPECT` takes a path that must exist, never a word. Every claim in this section was re-verified by me after the wrapper's failure, and none of the work was taken on the lane's report.
