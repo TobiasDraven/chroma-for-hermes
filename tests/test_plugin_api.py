@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -1974,6 +1975,50 @@ class CategoryLifecycleTests(PackTestCase):
         self.assertEqual([c["id"] for c in listing["categories"]], ["c", "a", "b"])
         self.assertEqual(
             [c["order"] for c in listing["categories"]], [base, base + 1, base + 2]
+        )
+
+    def test_a_separate_process_reads_the_order_the_reorder_wrote(self):
+        """Stage 3 acceptance, strongest form: a second OS PROCESS, same HOME.
+
+        The test above reloads the module inside this process, which proves the
+        order reached the disk. This one proves a *restarted backend* sees it:
+        a child interpreter that never shared this process's memory loads the
+        real module over the same HERMES_HOME and prints what it reads. If the
+        order lived in a module-level cache, this is the test that fails.
+        """
+        for cid, title in (("a", "A"), ("b", "B"), ("c", "C")):
+            self._mkcat(cid, title)
+        response = self._client().put("/categories/order", json={"ids": ["c", "a", "b"]})
+        self.assertEqual(response.status_code, 200, response.text)
+
+        child_source = (
+            "import importlib.util, json, pathlib, sys\n"
+            "spec = importlib.util.spec_from_file_location('chroma_child', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['chroma_child'] = module\n"
+            "spec.loader.exec_module(module)\n"
+            "module.HERMES_HOME = pathlib.Path(sys.argv[2])\n"
+            "listing = module.list_categories()['categories']\n"
+            "sys.stdout.write(json.dumps([[c['id'], c['order']] for c in listing]))\n"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        env["PYTHONIOENCODING"] = "utf-8"
+        child = subprocess.run(
+            [sys.executable, "-c", child_source, str(API_PATH), str(self.home)],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            env=env,
+        )
+        self.assertEqual(child.returncode, 0, "child failed:\n" + (child.stderr or "")[-3000:])
+
+        base = len(self.api.BUILTIN_CATEGORY_IDS)
+        self.assertEqual(
+            json.loads(child.stdout),
+            [["c", base], ["a", base + 1], ["b", base + 2]],
+            "a restarted backend must read the order the reorder wrote, not its own defaults",
         )
 
     def test_reorder_refuses_a_partial_list_and_names_the_missing_ids(self):
