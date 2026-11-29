@@ -1,6 +1,6 @@
 # Campaign — V2.2: comprehensive code review and bug-fix pass
 
-**Status:** planned, not started. **Baseline:** `v2.10.2` (`c4c2382`), in the catalog at
+**Status:** Stage 3 landed; exit criteria being closed for the `v2.11.0` tag. **Baseline:** `v2.10.2` (`c4c2382`), in the catalog at
 `8c1218683f`/`47d4739923`, re-pinned to 2.10.2 at `3a3fabfeaa`, shipped in canary `v0.23.4`.
 *(Corrected 2026-11-28: an earlier draft named `f84f893` as the catalog merge. That commit is
 "chore: map contributor email for TobiasDraven" — nothing to do with us.)*
@@ -65,8 +65,8 @@ Ordered by user impact, not by ease.
    ship to every user of that skin: unknown tokens, non-hex values, missing required
    tokens, `light_colors` present but `colors` absent, contrast below 4.5:1 on body text.
    **The contrast maths is not the gap** — `contrastRatio` (`plugin.template.js:238`),
-   `ensureContrast` (`:248`), `ContrastChip` (`:4203`) and a CI job over every painted pair
-   (`ci.yml:129-204`) all exist. The gap is **enforcement**: a user edit or an import with a
+   `ensureContrast` (`:248`), `ContrastChip` (`:4203`) and a CI job over every skins-v2 text pair
+   (`ci.yml:160-240`) all exist. The gap is **enforcement**: a user edit or an import with a
    3:1 body text saves silently, and only the editor's chip disagrees (verified 2026-11-28).
 6. **Host drift.** Hermes is `>=0.22.2` for us, `0.23.x` in canary. Every host seam we
    use (`THEMES_AREA`, `requestTheme`, `useTheme`, `config.set`, `host.onEvent`) must
@@ -132,8 +132,9 @@ diff, then the full gate battery re-run from a clean worktree, then a release.
 create but not rename or safely remove is a half-lifecycle, and the user pays for it. So the
 lifecycle closes in the release that precedes agent authoring.
 
-**What exists today, verified** (`chroma/dashboard/plugin_api.py`,
-`chroma/desktop/plugin.template.js`):
+**What existed at the baseline, verified** (`chroma/dashboard/plugin_api.py`,
+`chroma/desktop/plugin.template.js`). This is the 2.10.2 snapshot the campaign was
+written against — Stage 3 changed it, and the shipped state is in `docs/SPEC.md`:
 
 - `GET /categories` (`:2268`), `POST /categories` (`:2286`), `DELETE /categories/{id}`
   (`:2323`). **No rename route. No reorder route.** The record is `{id, title, order}`, and
@@ -202,8 +203,11 @@ lifecycle closes in the release that precedes agent authoring.
 - **Load test:** list/edit with 300 skins; assert route latency stays sane.
 - **Category lifecycle tests (Stage 3):** the five acceptance lines above, as pytest for
   the routes and node tests for the pure helpers.
-- **Contrast test for every shipped skin and pack:** body text ≥ 4.5:1, UI accent ≥ 3:1.
-  A shipped skin that fails legibility fails the gate.
+- **Contrast test for every shipped skin:** the `contrast` job reads `skins-v2/*.yaml`
+  and holds the text pairs the plugin paints to 4.5:1 (`ci.yml:160-240`). It
+  measures TEXT only. The plan overstated this deliverable: no 3:1 UI accent pair
+  is measured, and packs get no separate check — they ship the same catalogue
+  skins. A shipped skin below 4.5:1 on a text pair fails the gate.
 
 ## Exit criteria
 

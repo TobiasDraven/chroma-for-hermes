@@ -350,7 +350,7 @@ Four facts about that table that are easy to get wrong:
   `logic-drift` compare against a baseline under `.rigour/`, which is gitignored: on a fresh runner
   those gates build the baseline from the tree they are scanning and report nothing, while a
   developer with an old local `.rigour/style-baseline.json` sees five extra `style-drift` findings.
-  The clean-checkout view at the pin is 20 findings (2 critical, 12 high, 5 medium, 1 low); a
+  The clean-checkout view at the pin is 21 findings (2 critical, 13 high, 5 medium, 1 low); a
   developer's working tree can show more, and uncommitted work adds its own. Only the clean-checkout
   view is what the job compares against. Measure it in a clean clone when you are reproducing a CI
   failure — and remember that any change which moves the finding set (a lane fixing a finding, a

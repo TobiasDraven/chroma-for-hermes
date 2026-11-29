@@ -122,16 +122,57 @@ worktree before every release, and treat a new finding in your own new code as a
 
 | Deliverable | State |
 |---|---|
-| Coverage measurement in CI, as a report | **to do** (deliberately last: a number nobody reads yet) |
-| Property tests for the palette and name allocators | **`e616460`** — 225 cases, seeded, 4 strict xfails |
+| Coverage measurement in CI, as a report | **present, report-only**: 88% of `chroma/dashboard/plugin_api.py`, no threshold (`ci.yml` test job) |
+| Property tests for the palette and name allocators | **`e616460`** — 225 cases, seeded, 3 strict xfails |
 | Concurrency test through the real module | **`794c531`** — two module objects, forced interleave |
 | Load test at 300 skins | **`e616460`** — 50/150 ratio, plus a write-touches-one-file proof |
 | Category lifecycle tests | riding with lane S3-A (backend half) |
-| Contrast for every shipped skin and pack | **already exists** in CI; worst painted pair 4.5002:1 |
+| Contrast for every shipped skin's text pairs | **already exists** in CI; worst painted pair 4.5002:1; no pack-specific or accent check |
 
-Two findings the property lane raised that are NOT yet fixed, both queued behind S3-A:
-**`_slugify` never truncates** (a 300-char title mints a 300-char id; carried as a strict xfail so it
-cannot be forgotten), and two readings of `_free_slug`/`_free_duplicate_name` as stateful allocators
-when they are pure proposals — an invariant I wrote into the brief that the code cannot satisfy by
-design. The second is my brief's error, recorded as an xfail with the reason rather than quietly
-deleted.
+Three strict xfails remain in `tests/test_properties.py:304,333,379`: the literal wording of
+invariant 10, which conflicts with the 64-char cap, and two readings of
+`_free_slug`/`_free_duplicate_name` as stateful allocators when they are pure proposals. The second
+is my brief's error, recorded as an xfail with the reason rather than quietly deleted. Close the
+slug-cap finding: `_slugify_id` caps an id at mint time and `_slugify` stays unbounded, so a lookup
+cannot orphan a stored id. Real assertions now cover both (`tests/test_properties.py:122,140`).
+
+## Stage 3 landed — `e616460` (pane) and `a5883a0` (backend), plus `01c085f`
+
+Six defects, closed by code and each with a test that failed first: one dense `order` owner called
+from all four writers; `PATCH /categories/{id}` with an immutable id; `PUT /categories/order` that
+refuses a partial list by naming the missing ids; create from a title only, with the minted id
+previewed; and an import that reports `category_conflicts` instead of silently retitling a category
+the user already had.
+
+Two corrections against my own briefs, recorded so the next hand does not repeat them:
+- I told the backend lane a built-in in the order list is a `400`. The plan's acceptance line groups
+  rename, reorder and delete as `409`. **The plan wins**; the code and its test now answer 409.
+- I asked the property lane for invariants that treat `_free_slug`/`_free_duplicate_name` as
+  stateful. They are pure proposals. Three xfails carry that, with the reason inline.
+
+**The lesson worth carrying:** an id cap belongs to the thing that MINTS an id, never to the
+normaliser that looks one up. The first fix truncated `_slugify`, which would have made every
+previously stored long id unreachable — silently, and only for the users who already had one. The
+split (`_slugify` unbounded, `_slugify_id` capped, resolve exact-first) is the shape that cannot
+orphan a record.
+
+**Gate state at `01c085f`:** pytest 336 passed / 4 skipped / 3 xfailed, node 328/328, check-package,
+check-packs, check-host-classes and regenerate all exit 0, rigour pin PASS (21/21, no new, no stale).
+
+### Stage 3 review round — adversarial verifier
+
+The verifier returned five defects on the landed Stage 3 code, plus a title conflict that never
+cleared. Give each defect a test that fails without the fix. I ran the six tests on `01c085f` (six
+failed) and on `4699b4b` (six passed).
+
+| Defect | Fix |
+|---|---|
+| A failed import erased a category created while it ran | `_undo_imported_categories` removes only the ids the import added, under the same lock as create |
+| A duplicate-id reorder dropped a record | `_assign_dense_category_order` keeps every record that shares an id; the route also refuses duplicate ids with 400 |
+| An id-less record 500-ed every import | `_import_bundle_categories` skips records with no string id when it builds the order list |
+| Reorder refused an id a rename could reach | `reorder_categories` resolves ids exact-first instead of slugifying them on the way in |
+| A dry run promised a plan confirm could not run | The dry run takes the strict `_read_categories_for_update`, the same read confirm takes |
+| An NFD title conflicted forever | `_category_title_conflicts` compares titles in NFC |
+
+Evidence: `chroma/dashboard/plugin_api.py:1865-1896`, `:1917-1923`, `:2716-2748`, `:3630-3664`,
+`:3741-3759`; tests at `tests/test_plugin_api.py:2255,2305,2322,2339,2348,2363`.

@@ -53,8 +53,8 @@ ThemeProvider handoff and the app-owned storage keys are still in the build.
 `/api/plugins/chroma/`. All responses are JSON, because JSON REST is the only
 channel the pane has back to the backend.
 
-Twenty routes, all JSON, mounted by the host at `/api/plugins/chroma/`
-(verify with `grep -n '^@router\.' chroma/dashboard/plugin_api.py`):
+Twenty-two routes, all JSON, mounted by the host at `/api/plugins/chroma/`
+(verify with `grep -c '@router\.' chroma/dashboard/plugin_api.py`):
 
 | Route | Semantics |
 |:--|:--|
@@ -72,6 +72,8 @@ Twenty routes, all JSON, mounted by the host at `/api/plugins/chroma/`
 | `GET /categories` | the user's own categories plus the twelve built-in ids; an unreadable store reads as empty |
 | `POST /categories` | creates a user category; named 400/409 for an unsafe id, empty title, built-in id and duplicate id |
 | `DELETE /categories/{cat_id}` | deletes a record only; no skin file or index entry is touched, so skins fall back to their measured shelf; built-ins are refused |
+| `PATCH /categories/{cat_id}` | title only; 400 for an empty title or an unknown field, 409 for a built-in id, 404 for an unknown id. The stored id never changes, so every skin assignment keeps its key |
+| `PUT /categories/order` | body `{ids: [...]}`, the complete user list; 409 for a built-in, 400 with the ids named for a missing, unknown or duplicate id. Ids resolve exact-first, so a stored id `_slugify` would rewrite stays reachable. Rewrites `order` densely |
 | `POST /skins/duplicate` | forks a scene's effective palette into a first-class skin; a taken name resolves to `<base>-2` … `<base>-50` **inside the index lock**, never a 409; a failed index write unlinks the new file and its transports so nothing is orphaned |
 | `GET /packs` | pack records with member counts and a `missing` list; an unreadable record is reported, not fatal |
 | `POST /packs/export` | gathers members' current palettes into one versioned bundle and writes the pack record |
@@ -83,32 +85,34 @@ Route order is load-bearing only for static POST subpaths: `POST
 /skins/rename` stays above every `/skins/{name}` route so a future `POST
 /skins/{name}` cannot shadow it. `POST /skins/duplicate` is also a static
 literal; the dynamic `/skins/{name}` pair uses GET/PUT, so method matching keeps
-them distinct.
+them distinct. `PUT /categories/order` is also a static literal; the dynamic
+`/categories/{cat_id}` pair uses PATCH/DELETE, so method matching keeps them
+distinct.
 
-### Category lifecycle (2.10.2 shipped; 2.11.0 planned)
+### Category lifecycle (2.11.0 shipped)
 
-Shipped routes: `GET /categories`, `POST /categories` and
-`DELETE /categories/{cat_id}` (table above), plus the `category` field on
+All five category routes are shipped (table above), plus the `category` field on
 `PUT /skins/{name}` that files a skin under a user category. A create takes a
-title and slugifies an omitted id; refusals are named (400 for an unsafe id or
-empty title, 409 for a built-in or duplicate id). Delete removes only the
-sidecar record: no skin file or index entry is touched, and assigned skins fall
-back to their measured shelf. Built-in ids are refused with 409.
+title and slugifies an omitted id. Name each refusal: 400 for an unsafe id or an
+empty title, 409 for a built-in or a duplicate id. A rename changes the title
+only; never move the id, because every skin assignment holds that key. Delete
+removes only the sidecar record. No skin file or index entry is touched, and
+assigned skins fall back to their measured shelf. Built-in ids refuse rename,
+reorder and delete with 409.
 
-**2.11.0 — planned, not in the twenty shipped routes:**
+`PUT /categories/order` takes the complete list of user ids, not a patch. Every
+id must be a known user category, exactly once. Refuse a built-in with 409.
+Refuse a partial, unknown or duplicate list with 400, and name the ids: the
+missing ids, the unknown ids or the repeated id. Resolve ids exact-first, so a
+stored id that `_slugify` would rewrite stays reachable.
 
-- `PATCH /categories/{id}` — title only. The id is immutable because it is the
-  key held by every assignment; a built-in id is refused with 409.
-- `PUT /categories/order` — body `{ids: [...]}`. Every id must be a known user
-  category, exactly once; built-ins and a partial list are refused, the latter
-  with the missing id named (400).
-
-`order` is densified after create, delete and reorder as
-`len(BUILTIN_CATEGORY_IDS) + i` across the whole saved list, so no two records
-share an order. **Also planned in 2.11.0:** a title rename keeps every skin
-assignment, a delete confirms with the number of skins that will fall back,
-and a pack import reports a differing title as a conflict instead of
-overwriting the user's wording. Request and response shapes, refusals and
+One owner, `_assign_dense_category_order`, densifies `order` after create,
+delete, reorder and pack import. It writes `len(BUILTIN_CATEGORY_IDS) + i`
+across the whole saved list, so no two records share an order. A title rename
+keeps every skin assignment. A pack import reports a differing title in
+`category_conflicts` (`{id, kept, offered}`) in both the dry run and the confirm
+response; it never retitles a category the user has. Titles that differ only by
+Unicode normalisation do not conflict. Request and response shapes, refusals and
 acceptance lines are fixed in `docs/PLANS/PLAN-V2.2-CODE-REVIEW-CAMPAIGN.md`
 §"Stage 3".
 
