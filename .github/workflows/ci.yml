@@ -56,7 +56,14 @@ jobs:
         # finding in the catalog's own scan of this package, and a CI that
         # changes under you is not a CI you can reason about. These are the
         # versions the suites are green on; bump them deliberately.
-        run: pip install fastapi==0.133.1 PyYAML==6.0.3 pytest==9.1.1
+        #
+        # starlette is pinned BY HAND because fastapi only asks for
+        # `starlette>=0.40.0`: it floated to 1.10.0, whose TestClient imports a
+        # package called `httpx2`, and two route tests that pass on a dev box
+        # failed on all three runners. httpx is the test client's own need, not
+        # the plugin's, and it is declared here so a fresh clone can run the
+        # same suites a maintainer runs. Both were proven in a clean venv.
+        run: pip install fastapi==0.133.1 starlette==1.3.1 PyYAML==6.0.3 pytest==9.1.1 httpx==0.28.1
       # check-packs.py imports PyYAML at module scope, so it runs after the
       # interpreter and its dependency exist. The data contract is a gate: a
       # skin that loses a palette, a pack that loses every member, or a

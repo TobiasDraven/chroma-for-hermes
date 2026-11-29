@@ -301,21 +301,22 @@ test('listCategories: a transport failure yields an empty list', async () => {
   assert.deepEqual(plain(result), [])
 })
 
-test('createCategory: POST /categories with id and title', async () => {
+test('createCategory: POST /categories with a title only — the backend mints the id', async () => {
   const { t, calls } = await withRest(async (path, options) => {
     calls.push({ path, options })
     return { id: 'my-cat', title: 'My Cat' }
   })
-  await t.createCategory('my-cat', 'My Cat')
+  await t.createCategory('My Cat')
   assert.equal(calls[0].path, 'categories')
   assert.equal(calls[0].options.method, 'POST')
   assert.equal(typeof calls[0].options.body, 'object', 'rest() takes a plain object; the bridge serialises it')
-  assert.deepEqual(plain(calls[0].options.body), { id: 'my-cat', title: 'My Cat' })
+  assert.deepEqual(plain(calls[0].options.body), { title: 'My Cat' })
+  assert.ok(!('id' in calls[0].options.body), 'no hand-typed id: the form has one field')
 })
 
 test('createCategory: throws when no backend', async () => {
   const t = await ctx()
-  await assert.rejects(() => t.createCategory('x', 'X'), /backend/)
+  await assert.rejects(() => t.createCategory('X'), /backend/)
 })
 
 test('deleteCategory: DELETE /categories/{id}', async () => {

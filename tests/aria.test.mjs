@@ -112,13 +112,15 @@ test('WS2 the unlabelled text inputs and textareas are named', async () => {
   const { context } = await loadPlugin()
   const h = context.testHelpers
   const modal = h.CategoryModal({
-    categories: [], busy: false, name: '', title: '',
-    onName() {}, onTitle() {}, onCreate() {}, onDelete() {}, surface: '#101010', onClose() {}
+    categories: [], skins: [], busy: false, title: '', error: '',
+    onTitle() {}, onCreate() {}, surface: '#101010', onClose() {}
   })
   const labeled = findAll(modal, el => (el.type === 'input' || el.type === 'textarea') && typeof at(el, 'aria-label') === 'string')
   const names = labeled.map(el => at(el, 'aria-label'))
-  assert.ok(names.includes('Category id'), 'the category id field is named')
-  assert.ok(names.includes('Category title'), 'the category title field is named')
+  assert.ok(names.includes('Category title'), 'the one create field is named')
+  assert.ok(!names.includes('Category id'), 'there is no hand-typed id field')
+  const preview = findAll(modal, el => at(el, 'aria-label') === 'Category id preview')[0]
+  assert.ok(preview, 'the id the backend will mint is previewed before the click')
 
   const pre = context.PackImportPreview({
     groups: { new: [], identical: [], collides: [{ name: 'fern', to: 'fern-2' }] },

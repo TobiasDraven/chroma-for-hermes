@@ -1603,15 +1603,15 @@ async function listCategories() {
   return out
 }
 
-/** Create ONE user category: POST /categories with {id, title}. The backend
- *  slugs the id and refuses a built-in or a duplicate with a 409 that the caller
- *  shows as a field-level complaint — the create is not committed to local state
- *  until the backend has answered. */
-async function createCategory(id, title) {
+/** Create ONE user category: POST /categories with a TITLE only. The backend
+ *  slugifies the id, so the form offers one field and previews the id it will
+ *  mint; a duplicate slug is a 409 the caller renders as a complaint on that
+ *  field. Nothing is committed to local state until the backend has answered. */
+async function createCategory(title) {
   if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
   return await _rest('categories', {
     method: 'POST',
-    body: { id: id || '', title: title || '' }
+    body: { title: String(title || '').trim() }
   })
 }
 
@@ -1620,6 +1620,118 @@ async function createCategory(id, title) {
 async function deleteCategory(id) {
   if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
   return await _rest('categories/' + encodeURIComponent(id), { method: 'DELETE' })
+}
+
+/** Rename ONE user category: PATCH /categories/{id} with the TITLE only. The id
+ *  is the key every skin's assignment holds, so it is immutable — a rename that
+ *  changed it would orphan those skins. */
+async function renameCategory(id, title) {
+  if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
+  return await _rest('categories/' + encodeURIComponent(id), {
+    method: 'PATCH',
+    body: { title: String(title || '').trim() }
+  })
+}
+
+/** Rewrite the WHOLE user-category order: PUT /categories/order with the FULL
+ *  id list. A partial list is a 400 on the backend; this never sends one. */
+async function reorderCategories(ids) {
+  if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
+  return await _rest('categories/order', {
+    method: 'PUT',
+    body: { ids: Array.isArray(ids) ? ids.slice() : [] }
+  })
+}
+
+/** PURE: the id createCategory will mint. Mirrors plugin_api.py's _slugify
+ *  exactly: lower-case, runs of non-[a-z0-9] collapsed to one dash, trimmed at
+ *  both ends. Unicode letters are NOT alphanumeric to that regex either. */
+function categorySlug(value) {
+  return String(value == null ? '' : value).trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+}
+
+/** PURE: a new FULL id list with the item at `index` moved one slot up/down.
+ *  Returns null at the ends, so no partial or no-op write can be sent. */
+function movedCategoryIds(ids, index, direction) {
+  const list = Array.isArray(ids) ? ids.slice() : []
+  const i = Number(index)
+  const j = direction === 'up' ? i - 1 : direction === 'down' ? i + 1 : -1
+  if (!Number.isInteger(i) || i < 0 || i >= list.length || j < 0 || j >= list.length) return null
+  const item = list.splice(i, 1)[0]
+  list.splice(j, 0, item)
+  return list
+}
+
+/** PURE: the optimistic category list after a move, with `order` reassigned
+ *  densely from the built-ins' length. Returns null when the move is off the
+ *  ends, which is what disables the buttons. */
+function categoryOrderAfterMove(categories, id, direction) {
+  const list = Array.isArray(categories) ? categories : []
+  const index = list.findIndex(row => row && row.id === id)
+  const ids = movedCategoryIds(list.map(row => row && row.id ? row.id : ''), index, direction)
+  if (!ids) return null
+  const base = builtinCategoryIds().length
+  return ids.map((cid, i) => {
+    const row = list.find(entry => entry && entry.id === cid)
+    return row ? { ...row, order: base + i } : row
+  })
+}
+
+/** PURE: the locals for one reorder. Reorders optimistically and sends the FULL
+ *  list; on a failure it restores the PREVIOUS list and reports the error, so a
+ *  failed write never looks like it landed. `setCategories` is the pane's setter
+ *  and `refresh` re-reads the backend after a success. */
+async function commitCategoryMove(categories, id, direction, setCategories, refresh) {
+  const before = categories
+  const next = categoryOrderAfterMove(before, id, direction)
+  if (!next) return { moved: false, error: null, restored: before }
+  setCategories(next)
+  try {
+    await reorderCategories(next.map(row => row.id))
+    if (refresh) await refresh()
+    return { moved: true, error: null, next: next }
+  } catch (e) {
+    setCategories(before)
+    return { moved: false, error: e, restored: before }
+  }
+}
+
+/** PURE: how many skins the pane already holds under a shelf. This is the cost
+ *  a delete names — those skins fall back to their measured shelf and no skin
+ *  file changes. Uses effectiveCategory so a names-claimed skin is counted too. */
+function categorySkinCount(skins, categories, id) {
+  const list = Array.isArray(skins) ? skins : []
+  const cats = Array.isArray(categories) ? categories : []
+  return list.filter(skin => !!skin && effectiveCategory(skin, cats) === id).length
+}
+
+/** PURE: the delete confirm for a user category. It names the count and the
+ *  fallback before the click — a record-only delete is still not free. */
+function categoryDeleteNotice(cat, count) {
+  const title = (cat && (cat.title || cat.id)) || 'this category'
+  const n = Number(count) || 0
+  return {
+    title: 'Delete ' + title + '?',
+    message: n + (n === 1 ? ' skin holds this category.' : ' skins hold this category.'),
+    detail: 'Those skins fall back to their measured shelf. Their files do not change.',
+    confirm: 'Delete category'
+  }
+}
+
+/** PURE: ONE warning for every category title a pack import left alone. The
+ *  route reports {id, kept, offered}; one notice must name BOTH wordings. */
+function categoryConflictNotice(conflicts) {
+  const rows = Array.isArray(conflicts) ? conflicts.filter(row => row && typeof row === 'object') : []
+  if (!rows.length) return null
+  const kept = rows.map(row => row.kept).filter(v => typeof v === 'string' && v.trim())
+  const offered = rows.map(row => row.offered).filter(v => typeof v === 'string' && v.trim())
+  return {
+    kind: 'warning',
+    title: 'Category titles kept',
+    message: rows.length + ' category title(s) were kept: ' + kept.join(', ') + '.',
+    detail: 'The pack offered: ' + offered.join(', ') + '. Your own titles were left alone.'
+  }
 }
 
 /** Assign ONE skin to a category, or clear the assignment with '' — the "reset
@@ -4573,9 +4685,14 @@ function PackPickerModal({ packIds, packTotals, enabledPacks, hidden, onToggle, 
   })
 }
 
-/** The user's own shelves. The twelve measured families are read-only and are
- *  listed for orientation; the user's shelves can be created and dropped here. */
-function CategoryModal({ categories, busy, name, title, onName, onTitle, onCreate, onDelete, surface, onClose, announcement }) {
+/** The user's own shelves. The twelve built-in shelves are the measured colour
+ *  families: read-only, and listed only for orientation. The user's shelves get
+ *  the full lifecycle — create, rename in place, up/down reorder and a delete
+ *  behind a confirm that names its cost. The modal keeps the shared shell. */
+function CategoryModal({ categories, skins, busy, title, onTitle, onCreate, error,
+  editingId, editTitle, onEditTitle, onStartEdit, onCancelEdit, onSaveEdit,
+  onMove, onRequestDelete, rowError, deleting, onConfirmDelete, onCancelDelete,
+  surface, onClose, announcement }) {
   const list = Array.isArray(categories) ? categories : []
   return jsx(ModalShell, {
     title: 'Categories',
@@ -4585,45 +4702,73 @@ function CategoryModal({ categories, busy, name, title, onName, onTitle, onCreat
     announcement,
     onClose,
     children: jsxs('div', { className: 'flex flex-col gap-2', children: [
-      jsx('div', { key: 'builtins', className: 'flex flex-wrap gap-1', children:
-        THEME_CATEGORIES.map(category => jsx('span', {
-          key: category.id,
-          className: 'rounded border border-(--ui-stroke-secondary) px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary)',
-          children: category.title
-        }))
-      }),
-      list.length
-        ? jsx(CategoryList, { key: 'list', categories: list, busy, onDelete })
-        : jsx('div', { key: 'none', className: 'text-[0.6875rem] text-(--ui-text-tertiary)', children: 'No categories of your own yet.' }),
-      jsxs('div', { key: 'create', className: 'flex flex-wrap items-center gap-1 pt-1', children: [
-        jsx('input', {
-          key: 'id',
-          type: 'text',
-          value: name,
-          placeholder: 'category id',
-          title: 'A slug for the category (lowercase, dashes)',
-          'aria-label': 'Category id',
-          onChange: e => onName(e && e.target ? e.target.value : ''),
-          className: 'h-7 w-28 rounded border border-(--ui-stroke-secondary) px-1 font-mono text-[0.625rem]'
+      // Built-ins are spans, never buttons: no rename, reorder or delete affordance.
+      jsxs('div', { key: 'builtins', className: 'flex flex-col gap-1', children: [
+        jsx('div', {
+          key: 'why',
+          className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
+          children: 'The twelve measured colour families are fixed: read-only, with no rename, reorder or delete.'
         }),
-        jsx('input', {
-          key: 'title',
-          type: 'text',
-          value: title,
-          placeholder: 'Display title',
-          title: 'The title shown on the shelf',
-          'aria-label': 'Category title',
-          onChange: e => onTitle(e && e.target ? e.target.value : ''),
-          className: 'h-7 w-32 rounded border border-(--ui-stroke-secondary) px-1 text-[0.625rem]'
-        }),
-        jsx('button', {
-          key: 'go',
-          type: 'button',
-          disabled: Boolean(busy) || !String(name || '').trim(),
-          onClick: onCreate,
-          className: MANAGE_BUTTON_CLASS,
-          children: busy ? 'Working…' : 'Create category'
+        jsx('div', { key: 'chips', className: 'flex flex-wrap gap-1', children:
+          THEME_CATEGORIES.map(category => jsx('span', {
+            key: category.id,
+            className: 'rounded border border-(--ui-stroke-secondary) px-1.5 py-0.5 text-[0.625rem] text-(--ui-text-tertiary)',
+            title: category.title + ' is a measured shelf; it cannot be renamed, reordered or deleted',
+            children: category.title
+          }))
         })
+      ]}),
+      list.length
+        ? jsx(CategoryList, {
+            key: 'list', categories: list, skins, busy,
+            editingId, editTitle, onEditTitle, onStartEdit, onCancelEdit,
+            onSaveEdit, onMove, onRequestDelete, rowError
+          })
+        : jsx('div', { key: 'none', className: 'text-[0.6875rem] text-(--ui-text-tertiary)', children: 'No categories of your own yet.' }),
+      deleting
+        ? jsx(CategoryDeleteConfirm, {
+            key: 'confirm', target: deleting, busy,
+            onConfirm: onConfirmDelete, onCancel: onCancelDelete
+          })
+        : null,
+      jsxs('div', { key: 'create', className: 'flex flex-col gap-1 pt-1', children: [
+        jsxs('div', { key: 'fields', className: 'flex flex-wrap items-center gap-1', children: [
+          jsx('input', {
+            key: 'title',
+            type: 'text',
+            value: title,
+            placeholder: 'Display title',
+            title: 'The title shown on the shelf',
+            'aria-label': 'Category title',
+            onChange: e => onTitle(e && e.target ? e.target.value : ''),
+            className: 'h-7 w-32 rounded border border-(--ui-stroke-secondary) px-1 text-[0.625rem]'
+          }),
+          jsx('button', {
+            key: 'go',
+            type: 'button',
+            disabled: Boolean(busy) || !String(title || '').trim(),
+            'aria-label': 'Create category',
+            onClick: onCreate,
+            className: MANAGE_BUTTON_CLASS,
+            children: busy ? 'Working…' : 'Create category'
+          })
+        ]}),
+        jsx('div', {
+          key: 'preview',
+          className: 'font-mono text-[0.625rem] text-(--ui-text-tertiary)',
+          'aria-label': 'Category id preview',
+          children: String(title || '').trim() ? ('Creates id: ' + categorySlug(title)) : 'Id is generated from the title'
+        }),
+        error
+          ? jsx('div', {
+              key: 'error',
+              className: 'text-[0.625rem]',
+              // `text-(--ui-error)` has no host rule; the complaint colour is inline.
+              style: { color: 'var(--ui-error)' },
+              role: 'alert',
+              children: String(error)
+            })
+          : null
       ]})
     ]})
   })
@@ -5233,39 +5378,189 @@ function PackRow({ pack, busy, onExport, onDelete }) {
   ]})
 }
 
-/** The pack list, with the required empty state. */
-function CategoryList({ categories, busy, onDelete }) {
-  if (!categories || !categories.length) {
+/** The delete confirm, rendered in the row's place once asked. The count comes
+ *  from the skins the pane already holds — no extra route, no guess. */
+function CategoryDeleteConfirm({ target, busy, onConfirm, onCancel }) {
+  const t = target || {}
+  const notice = categoryDeleteNotice(t, t.count)
+  const name = t.title || t.id || ''
+  return jsxs('div', {
+    key: 'delete-confirm',
+    role: 'alert',
+    className: 'flex flex-col gap-1 rounded border border-(--ui-stroke-secondary) px-2 py-1 text-[0.625rem]',
+    children: [
+      jsx('div', { key: 'q', className: 'font-medium', children: notice.title }),
+      jsx('div', { key: 'c', children: notice.message + ' ' + notice.detail }),
+      jsxs('div', { key: 'a', className: 'flex items-center gap-1', children: [
+        jsx('button', {
+          key: 'yes',
+          type: 'button',
+          disabled: !!busy,
+          'aria-label': 'Confirm delete category ' + name,
+          // `text-(--ui-error)` has no host rule; the destructive colour is inline.
+          style: { color: 'var(--ui-error)' },
+          onClick: () => { if (onConfirm) onConfirm(t.id) },
+          className: MANAGE_BUTTON_CLASS,
+          children: busy ? 'Deleting…' : notice.confirm
+        }),
+        jsx('button', {
+          key: 'no',
+          type: 'button',
+          disabled: !!busy,
+          'aria-label': 'Keep category ' + name,
+          onClick: () => { if (onCancel) onCancel() },
+          className: MANAGE_BUTTON_CLASS,
+          children: 'Cancel'
+        })
+      ]})
+    ]
+  })
+}
+
+/** One user row. The id is shown read-only beside the title because every skin
+ *  holds it. Rename swaps the title for an input; Enter or Save commits, Escape
+ *  cancels. Up/down are disabled at the ends; Delete only asks for a confirm. */
+function CategoryRow({ cat, index, total, skins, categories, busy, editingId, editTitle,
+  onEditTitle, onStartEdit, onCancelEdit, onSaveEdit, onMove, onRequestDelete, rowError }) {
+  const id = (cat && cat.id) || ''
+  const title = (cat && (cat.title || cat.id)) || ''
+  const editing = editingId === id
+  const count = categorySkinCount(skins, categories, id)
+  const commit = () => onSaveEdit(id, editTitle)
+  return jsxs('div', {
+    key: id,
+    className: 'flex flex-col gap-1',
+    children: [
+      jsxs('div', { key: 'row', className: 'flex items-center gap-1', children: [
+        editing
+          ? jsx('input', {
+              key: 'edit',
+              type: 'text',
+              value: editTitle,
+              'aria-label': 'New title for category ' + id,
+              onChange: e => onEditTitle(e && e.target ? e.target.value : ''),
+              onKeyDown: e => {
+                if (!e) return
+                if (e.key === 'Enter') { if (e.preventDefault) e.preventDefault(); commit() }
+                else if (e.key === 'Escape') { if (e.preventDefault) e.preventDefault(); onCancelEdit() }
+              },
+              className: 'h-7 min-w-0 flex-1 rounded border border-(--ui-stroke-secondary) px-1 text-[0.625rem]'
+            })
+          : jsx('span', {
+              key: 'title',
+              className: 'min-w-0 flex-1 truncate text-[0.625rem] text-(--ui-text-secondary)',
+              title: id,
+              children: title
+            }),
+        jsx('span', {
+          key: 'id',
+          className: 'shrink-0 font-mono text-[0.625rem] text-(--ui-text-tertiary)',
+          title: 'The id every skin holds; it cannot change',
+          children: id
+        }),
+        jsx('span', {
+          key: 'count',
+          className: 'shrink-0 text-[0.625rem] text-(--ui-text-tertiary)',
+          title: 'Skins holding this category',
+          children: String(count)
+        }),
+        editing
+          ? jsx('button', {
+              key: 'save',
+              type: 'button',
+              disabled: !!busy || !String(editTitle || '').trim(),
+              'aria-label': 'Save title for category ' + id,
+              onClick: commit,
+              className: MANAGE_BUTTON_CLASS,
+              children: 'Save'
+            })
+          : jsx('button', {
+              key: 'rename',
+              type: 'button',
+              disabled: !!busy,
+              'aria-label': 'Rename category ' + title,
+              onClick: () => onStartEdit(id),
+              className: MANAGE_BUTTON_CLASS,
+              children: 'Rename'
+            }),
+        editing
+          ? jsx('button', {
+              key: 'cancel',
+              type: 'button',
+              disabled: !!busy,
+              'aria-label': 'Cancel rename of category ' + id,
+              onClick: () => onCancelEdit(),
+              className: MANAGE_BUTTON_CLASS,
+              children: 'Cancel'
+            })
+          : null,
+        jsx('button', {
+          key: 'up',
+          type: 'button',
+          disabled: !!busy || index === 0,
+          'aria-label': 'Move category ' + title + ' up',
+          onClick: () => onMove(id, 'up'),
+          className: MANAGE_BUTTON_CLASS,
+          children: '↑'
+        }),
+        jsx('button', {
+          key: 'down',
+          type: 'button',
+          disabled: !!busy || index === total - 1,
+          'aria-label': 'Move category ' + title + ' down',
+          onClick: () => onMove(id, 'down'),
+          className: MANAGE_BUTTON_CLASS,
+          children: '↓'
+        }),
+        jsx('button', {
+          key: 'delete',
+          type: 'button',
+          disabled: !!busy,
+          'aria-label': 'Delete category ' + title,
+          title: 'Delete this category. ' + count + ' skin(s) fall back to their measured shelf; their files do not change.',
+          onClick: () => onRequestDelete(id),
+          className: MANAGE_BUTTON_CLASS,
+          children: 'Delete'
+        })
+      ]}),
+      rowError && !editing
+        ? jsx('div', {
+            key: 'err',
+            className: 'text-[0.625rem]',
+            // `text-(--ui-error)` has no host rule; the failure colour is inline.
+            style: { color: 'var(--ui-error)' },
+            role: 'alert',
+            children: String(rowError)
+          })
+        : null
+    ]
+  })
+}
+
+/** The user's own shelves, in the backend's saved order. Built-ins are handled
+ *  by CategoryModal and never reach this list, so no lifecycle control can be
+ *  offered for one of the twelve measured shelves. */
+function CategoryList({ categories, skins, busy, editingId, editTitle, onEditTitle,
+  onStartEdit, onCancelEdit, onSaveEdit, onMove, onRequestDelete, rowError }) {
+  const list = Array.isArray(categories) ? categories : []
+  if (!list.length) {
     return jsx(EmptyState, {
       title: 'No user categories yet',
       description: 'Create your own shelf to file skins under, beside the twelve measured ones.'
     })
   }
-  return jsxs('div', { className: 'flex flex-col gap-1', children: categories.map(cat =>
-    jsxs('div', {
-      key: cat.id,
-      className: 'flex items-center gap-1',
-      children: [
-        jsx('span', {
-          className: 'min-w-0 flex-1 truncate text-[0.625rem] text-(--ui-text-secondary)',
-          title: cat.id,
-          children: cat.title || cat.id
-        }),
-        jsx('button', {
-          key: 'delete',
-          type: 'button',
-          disabled: busy,
-          onClick: () => onDelete(cat.id),
-          title: 'Delete this category. Skins filed under it fall back to their measured shelf.',
-          'aria-label': 'Delete category ' + (cat.title || cat.id),
-          className: MANAGE_BUTTON_CLASS,
-          children: busy ? '\u2026' : 'Delete'
-        })
-      ]
+  return jsxs('div', { className: 'flex flex-col gap-1', children: list.map((cat, index) =>
+    jsx(CategoryRow, {
+      key: (cat && cat.id) || index,
+      cat, index, total: list.length, skins, categories: list, busy,
+      editingId, editTitle, onEditTitle, onStartEdit, onCancelEdit,
+      onSaveEdit, onMove, onRequestDelete,
+      rowError: rowError && rowError.id === (cat && cat.id) ? rowError.message : null
     })
   )})
 }
 
+/** The pack list, with the required empty state. */
 function PackList({ packs, busy, onExport, onDelete }) {
   if (!packs || !packs.length) {
     return jsx(EmptyState, { title: 'No packs yet', description: 'Save your filtered skins as a pack, or import one someone sent you.' })
@@ -5513,12 +5808,18 @@ function ThemePicker() {
   // empty and the editor falls back to measured-only, same as packs.
   const [categories, setCategories] = useState([])
 
-  // E4 — the category create form. `categoryName` is the id (a slug the user
-  // types), `categoryTitle` is the display name. Both reset on a successful
-  // create so the form is ready for the next one.
-  const [categoryName, setCategoryName] = useState('')
+  // Stage 3 — the category lifecycle. Create has ONE field (the title): the id
+  // is previewed from it and minted by the backend. `categoryError` is the field
+  // complaint (a 409 adds no row), the `editing*` pair is the rename-in-place
+  // row, `categoryRowError` keeps a failed rename's old title visible, and
+  // `deletingCategory` is the confirm that names its cost.
   const [categoryTitle, setCategoryTitle] = useState('')
   const [categoryBusy, setCategoryBusy] = useState(false)
+  const [categoryError, setCategoryError] = useState('')
+  const [editingCategoryId, setEditingCategoryId] = useState(null)
+  const [categoryEditTitle, setCategoryEditTitle] = useState('')
+  const [categoryRowError, setCategoryRowError] = useState(null)
+  const [deletingCategory, setDeletingCategory] = useState(null)
 
   // E3 — the pack surface. `packs` is the list the section renders; the import
   // flow is a small state machine: a paste box, a dry-run PREVIEW grouped by
@@ -6251,7 +6552,10 @@ function ThemePicker() {
       const applied = applyPackChoices(packBundle, packChoices)
       const result = await requestPackImport(applied.bundle, false)
       haptic('tap')
-      setAnnouncement(packImportNotice(result).title)
+      // Stage 3: a pack that wanted to retitle a user category is reported ONCE,
+      // by both titles. The backend kept the user's title; nothing is overwritten.
+      const changed = categoryConflictNotice(result && result.category_conflicts)
+      setAnnouncement(changed ? changed.title : packImportNotice(result).title)
       setPackBundle(null)
       setPackGroups(null)
       setPackChoices({})
@@ -6259,6 +6563,7 @@ function ThemePicker() {
       setImportOpen(false)
       await refreshOwned()
       host.notify(packImportNotice(result))
+      if (changed) host.notify(changed)
     } catch (e) {
       host.notify({ kind: 'error', message: 'Import failed: ' + (e && e.message ? e.message : e) })
     } finally {
@@ -6315,45 +6620,126 @@ function ThemePicker() {
     }
   }
 
-  // E4 — the category handlers. Create POSTs to /categories and refreshes the
-  // list; delete DELETEs /categories/{id}; assign PUTs the skin's category field
-  // via the skin's own in-place route. All three ride refreshOwned() so the
-  // gallery, the shelves and the picker all see the new state at once.
+  // Stage 3 — the category lifecycle. Create posts a TITLE only; rename PATCHes
+  // the title with the immutable id in the path; reorder PUTs the FULL id list;
+  // delete is behind a confirm naming the skins that fall back. A failure keeps
+  // the old local value and says so — no write is assumed to have landed.
   const handleCreateCategory = async () => {
     if (categoryBusy) return
-    const id = (categoryName || '').trim()
     const title = (categoryTitle || '').trim()
-    if (!id) {
-      host.notify({ kind: 'error', message: 'Give the category an id' })
+    if (!title) {
+      setCategoryError('Give the category a title')
       return
     }
+    setCategoryError('')
     setCategoryBusy(true)
     try {
-      await createCategory(id, title)
-      setCategoryName('')
+      const made = await createCategory(title)
       setCategoryTitle('')
       haptic('tap')
       await refreshOwned()
-      host.notify({ kind: 'success', title: 'Category created', message: 'Filed under ' + id })
+      host.notify({
+        kind: 'success',
+        title: 'Category created',
+        message: 'Created ' + (made && made.title ? made.title : title),
+        detail: 'Id: ' + categorySlug(title) + '. File skins under it from a card.'
+      })
     } catch (e) {
       const failure = categoryCreateFailure(e)
+      // The complaint sits beside the field, not only in a toast; no row is added.
+      setCategoryError(failure.message)
       host.notify(failure.notice)
     } finally {
       setCategoryBusy(false)
     }
   }
 
-  const handleDeleteCategory = async (id) => {
+  const startCategoryEdit = (id) => {
+    const row = categories.find(cat => cat && cat.id === id)
+    if (!row) return
+    setCategoryRowError(null)
+    setCategoryEditTitle(row.title || id)
+    setEditingCategoryId(id)
+  }
+  const cancelCategoryEdit = () => { setEditingCategoryId(null); setCategoryRowError(null) }
+
+  const commitCategoryRename = async (id, draft) => {
     if (categoryBusy || !id) return
+    const title = (draft || '').trim()
+    if (!title) {
+      setCategoryRowError({ id, message: 'Give the category a title' })
+      return
+    }
+    setCategoryBusy(true)
+    setCategoryRowError(null)
+    try {
+      await renameCategory(id, title)
+      setEditingCategoryId(null)
+      haptic('tap')
+      await refreshOwned()
+      host.notify({
+        kind: 'info',
+        title: 'Category renamed',
+        message: 'Title is now ' + title + '. The id ' + id + ' did not change.'
+      })
+    } catch (e) {
+      // The local list is untouched: the old title stays on the row, and the
+      // reason is named there rather than hidden in a toast.
+      setEditingCategoryId(null)
+      setCategoryRowError({
+        id,
+        message: 'Rename failed: ' + (e && e.message ? e.message : e) + '. The old title was kept.'
+      })
+    } finally {
+      setCategoryBusy(false)
+    }
+  }
+
+  const moveCategory = async (id, direction) => {
+    if (categoryBusy) return
     setCategoryBusy(true)
     try {
-      await deleteCategory(id)
+      const result = await commitCategoryMove(categories, id, direction, setCategories, refreshOwned)
+      if (result.error) {
+        host.notify({
+          kind: 'error', title: 'Reorder failed',
+          message: 'The old order was restored. ' + (result.error.message || result.error)
+        })
+      } else if (result.moved) {
+        haptic('tap')
+      }
+    } finally {
+      setCategoryBusy(false)
+    }
+  }
+
+  const requestDeleteCategory = (id) => {
+    if (categoryBusy) return
+    const row = categories.find(cat => cat && cat.id === id)
+    if (!row) return
+    // No new route: the count comes from the skins the pane already holds.
+    setDeletingCategory({
+      id, title: row.title || id,
+      count: categorySkinCount(allSkins, categories, id)
+    })
+  }
+  const cancelDeleteCategory = () => setDeletingCategory(null)
+
+  const confirmDeleteCategory = async () => {
+    const target = deletingCategory
+    if (!target || categoryBusy) return
+    setCategoryBusy(true)
+    try {
+      await deleteCategory(target.id)
+      setDeletingCategory(null)
       haptic('tap')
       await refreshOwned()
       host.notify({
         kind: 'info',
         title: 'Category deleted',
-        message: 'Removed ' + id + '. Skins filed under it fall back to their measured shelf.'
+        message: 'Removed ' + target.id + '.',
+        detail: target.count + (target.count === 1 ? ' skin falls' : ' skins fall')
+          + ' back to its measured shelf; no skin file changed.'
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -6821,13 +7207,24 @@ function ThemePicker() {
         ? jsx(CategoryModal, {
             key: 'chroma-categories-modal',
             categories,
+            skins: allSkins,
             busy: categoryBusy,
-            name: categoryName,
             title: categoryTitle,
-            onName: setCategoryName,
             onTitle: setCategoryTitle,
+            error: categoryError,
             onCreate: handleCreateCategory,
-            onDelete: handleDeleteCategory,
+            editingId: editingCategoryId,
+            editTitle: categoryEditTitle,
+            onEditTitle: setCategoryEditTitle,
+            onStartEdit: startCategoryEdit,
+            onCancelEdit: cancelCategoryEdit,
+            onSaveEdit: commitCategoryRename,
+            onMove: moveCategory,
+            onRequestDelete: requestDeleteCategory,
+            rowError: categoryRowError,
+            deleting: deletingCategory,
+            onConfirmDelete: confirmDeleteCategory,
+            onCancelDelete: cancelDeleteCategory,
             surface: modalSurface,
             announcement: categoryBusy ? 'Working on the category.' : '',
             onClose: () => setCategoriesOpen(false)
