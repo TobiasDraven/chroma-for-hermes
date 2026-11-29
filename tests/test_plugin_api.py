@@ -2014,9 +2014,22 @@ class CategoryLifecycleTests(PackTestCase):
         )
         self.assertEqual(child.returncode, 0, "child failed:\n" + (child.stderr or "")[-3000:])
 
+        # Parse the child's answer with its own evidence attached: if it ever
+        # prints something that is not JSON, this test's whole purpose is to show
+        # what the child actually said, not to raise a bare JSONDecodeError.
+        try:
+            seen = json.loads(child.stdout)
+        except ValueError:
+            self.fail(
+                "the child printed no JSON.\nstdout:\n"
+                + (child.stdout or "")[-2000:]
+                + "\nstderr:\n"
+                + (child.stderr or "")[-2000:]
+            )
+
         base = len(self.api.BUILTIN_CATEGORY_IDS)
         self.assertEqual(
-            json.loads(child.stdout),
+            seen,
             [["c", base], ["a", base + 1], ["b", base + 2]],
             "a restarted backend must read the order the reorder wrote, not its own defaults",
         )
@@ -2074,8 +2087,10 @@ class CategoryLifecycleTests(PackTestCase):
         self.assertEqual(self.api._read_categories(), [])
 
     def test_a_long_title_mints_an_id_within_the_cap(self):
+        # A title is now bounded at 80; 71 characters still exceed the 64-char id
+        # cap, so this keeps testing the slug truncation it was written to guard.
         created = self.api.create_category(
-            self.api.CategoryCreateRequest(title="A very long title " * 20)
+            self.api.CategoryCreateRequest(title="A very long title " * 4)
         )
         self.assertLessEqual(len(created["id"]), self.api.MAX_SKIN_NAME_CHARS)
         self.assertNotEqual(created["id"][-1:], "-", "a truncated id must not end in a hyphen")
@@ -2860,6 +2875,86 @@ class WaveBRegressionTests(PackTestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertIn("alpha", response.json()["detail"])
         self.assertEqual(self.api._first_duplicate(["beta", "alpha", "alpha"]), "alpha")
+
+
+class WaveCTextBoundTests(PackTestCase):
+    """Wave C: display strings are bounded, refused by name, before any write."""
+
+    def test_a_category_title_over_the_limit_is_refused(self):
+        response = self._client().post("/categories", json={"title": "x" * 81})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("80", str(response.json()["detail"]))
+
+        response = self._client().post(
+            "/categories", json={"id": "exactly-eighty", "title": "y" * 80}
+        )
+        self.assertIn(response.status_code, (200, 201), response.text)
+        listing = self._client().get("/categories")
+        self.assertIn("y" * 80, [c["title"] for c in listing.json()["categories"]])
+
+    def test_a_skin_label_over_the_limit_is_refused_and_nothing_is_written(self):
+        self._import("owned")
+        self.api.put_skin("owned", self.api.ScenePaletteRequest(label="Original Label"))
+        before = self.api.get_skin("owned")["label"]
+        self.assertEqual(before, "Original Label")
+
+        response = self._client().put("/skins/owned", json={"label": "x" * 81})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("label", str(response.json()["detail"]))
+        self.assertEqual(
+            self.api.get_skin("owned")["label"], before,
+            "a refused label must not half-apply to a skin that was already saved",
+        )
+
+    def test_a_skin_description_over_the_limit_is_refused(self):
+        self._import("described", description="Original description")
+        before = self.api.get_skin("described")["description"]
+        path = Path(self.home) / "skins" / "described.yaml"
+
+        response = self._client().put("/skins/described", json={"description": "x" * 601})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("600", str(response.json()["detail"]))
+        self.assertEqual(self.api.get_skin("described")["description"], before)
+        self.assertEqual(self.api._read_skin_file(path)["description"], before)
+
+    def test_a_bundle_skin_with_an_oversized_label_fails_the_dry_run(self):
+        entry = self._entry("stranger")
+        entry["label"] = "x" * 81
+        response = self._client().post(
+            "/packs/import", json={**self._bundle(skins=[entry]), "dryRun": True}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        detail = str(response.json()["detail"])
+        self.assertIn("stranger", detail)
+        self.assertIn("label", detail)
+        self.assertFalse((Path(self.home) / "skins" / "stranger.yaml").exists())
+        self.assertEqual(self.api.list_packs()["count"], 0)
+
+    def test_a_duplicate_label_over_the_limit_is_refused_and_no_fork_is_written(self):
+        self._import("source")
+        response = self._client().post(
+            "/skins/duplicate",
+            json={"name": "source", "to": "forked", "label": "x" * 81, "light": {"background": "#123456"}},
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("label", str(response.json()["detail"]))
+        self.assertFalse(
+            (Path(self.home) / "skins" / "forked.yaml").exists(),
+            "a refused fork must not leave a skin file behind",
+        )
+
+    def test_a_bundle_category_title_over_the_limit_fails_the_dry_run(self):
+        bundle = self._bundle(skins=[self._entry("visitor")])
+        bundle["categories"] = [{"id": "hostile-shelf", "title": "x" * 81}]
+        response = self._client().post("/packs/import", json={**bundle, "dryRun": True})
+        self.assertEqual(response.status_code, 400, response.text)
+        detail = str(response.json()["detail"])
+        self.assertIn("title", detail)
+        self.assertFalse((Path(self.home) / "skins" / "visitor.yaml").exists())
+
+    def test_the_limits_are_the_documented_ones(self):
+        self.assertEqual(self.api.MAX_TITLE_CHARS, 80)
+        self.assertEqual(self.api.MAX_DESCRIPTION_CHARS, 600)
 
 
 if __name__ == "__main__":

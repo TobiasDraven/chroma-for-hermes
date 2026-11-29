@@ -89,6 +89,19 @@ them distinct. `PUT /categories/order` is also a static literal; the dynamic
 `/categories/{cat_id}` pair uses PATCH/DELETE, so method matching keeps them
 distinct.
 
+### Display-string limits (2.11.2)
+
+Every display string that reaches a write is bounded, refused by name, before
+anything is written: `MAX_TITLE_CHARS = 80` for a category `title` and a skin
+`label`, `MAX_DESCRIPTION_CHARS = 600` for a skin `description`. The routes that
+refuse over the limit are `POST /categories`, `PATCH /categories/{cat_id}`,
+`PUT /skins/{name}`, `POST /import`, `POST /skins/duplicate`, and both bundle
+paths — a bundle's skin labels, descriptions and category titles fail the dry run
+exactly as they would fail the import, so nothing lands half-checked.
+
+The server refuses; it never truncates. A truncated label would show the user a
+name they never chose.
+
 ### Category lifecycle (2.11.0 shipped)
 
 All five category routes are shipped (table above), plus the `category` field on

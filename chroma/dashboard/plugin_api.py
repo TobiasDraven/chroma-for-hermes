@@ -680,6 +680,29 @@ BUILTIN_CATEGORY_IDS: tuple[str, ...] = (
 
 MAX_CATEGORY_ORDER_IDS = 500  # a shelf count, not a bulk API; bounds the work done under the lock
 
+# Display strings, not documents. The limits are generous for a name and a sentence,
+# and they exist because nothing downstream truncates: an unbounded string lands in
+# the skin YAML, the provenance index and the pane's DOM, and it survives every
+# restart. A bundle can carry one from a stranger.
+MAX_TITLE_CHARS = 80  # a category title, a skin label
+MAX_DESCRIPTION_CHARS = 600  # a skin's description: a sentence or two, not an essay
+
+
+def _bounded_text(value: str | None, *, field: str, limit: int) -> str:
+    """The value stripped, refused by name when it is longer than the limit.
+
+    Refused, never truncated: a truncated label is a silent lie about what the user
+    typed, and the pane would then show a name the user never chose.
+    """
+    text = (value or "").strip()
+    if len(text) > limit:
+        raise HTTPException(
+            400,
+            f"{field} is {len(text)} characters; the limit is {limit}. Shorten it and retry.",
+        )
+    return text
+
+
 CORE_NAMES = frozenset(
     {
         # Desktop theme names the picker must not shadow.
@@ -847,6 +870,9 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
     oversized = _theme_too_large(theme)
     if oversized:
         raise HTTPException(413, f"theme is too large: {oversized}")
+    description = _bounded_text(
+        req.description or f"TweakCN {name}", field="description", limit=MAX_DESCRIPTION_CHARS
+    )
 
     # A colour bucket is an OBJECT. `.get()` is called on all three below, and a
     # truthy list/string reached it as an unhandled 500 while a falsy one became
@@ -913,7 +939,7 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
 
     data: dict[str, Any] = {
         "name": name,
-        "description": (req.description or f"TweakCN {name}").strip(),
+        "description": description,
         "colors": token_map,
     }
     if lights:
@@ -2327,6 +2353,10 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
     light = _normalise_palette(req.light, what="light")
     dark = _normalise_palette(req.dark, what="dark")
     typography = _normalise_typography(req.typography)
+    # Bound the two display strings here, before ANY write: a refusal must be a
+    # whole refusal, not a palette saved with a half-applied label or description.
+    label = _bounded_text(req.label, field="label", limit=MAX_TITLE_CHARS)
+    description = _bounded_text(req.description, field="description", limit=MAX_DESCRIPTION_CHARS)
     # A category assignment IS an edit, so it counts as content here. Pydantic's
     # `model_fields_set` separates "category omitted" from "category explicitly
     # cleared" -- both are falsy, but only the first means "nothing to write".
@@ -2334,8 +2364,8 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
         not light
         and not dark
         and not typography
-        and not req.description
-        and not req.label
+        and not description
+        and not label
         and "category" not in req.model_fields_set
     ):
         raise HTTPException(
@@ -2416,7 +2446,7 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
 
         data: dict[str, Any] = {
             "name": clean,
-            "description": req.description or existing.get("description") or record.get("label") or clean,
+            "description": description or existing.get("description") or record.get("label") or clean,
             "colors": merged_light,
         }
         if merged_light:
@@ -2442,8 +2472,8 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
             updated.setdefault("gateway", {})["light"] = f"{clean}-light"
         if dark:
             updated.setdefault("gateway", {})["dark"] = f"{clean}-dark"
-        if req.label:
-            updated["label"] = req.label
+        if label:
+            updated["label"] = label
         # "" is a real value here, not an omission: it clears the assignment.
         updated["category"] = category
         updated["editedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -2711,7 +2741,7 @@ def rename_category(cat_id: str, req: CategoryRenameRequest) -> dict[str, Any]:
     if extra:
         keys = ", ".join(sorted(str(key) for key in extra))
         raise HTTPException(400, f"only 'title' can be renamed; unknown field(s): {keys}")
-    title = (req.title or "").strip()
+    title = _bounded_text(req.title, field="title", limit=MAX_TITLE_CHARS)
     if not title:
         raise HTTPException(400, "a category needs a non-empty title")
     raw = (cat_id or "").strip()
@@ -2822,7 +2852,9 @@ def create_category(req: CategoryCreateRequest) -> dict[str, Any]:
     Refusals are explicit and named: an unsafe id, an empty title, a built-in id and
     a duplicate id each get their own status and message. A failed write is a 500 —
     the atomic replace leaves the prior file intact, so there is no half-file."""
-    title = (req.title or "").strip()
+    # Bound before the slug is derived: the 400 must name the field the user typed,
+    # not the 81-character id it would otherwise reduce to.
+    title = _bounded_text(req.title, field="title", limit=MAX_TITLE_CHARS)
     if not title:
         raise HTTPException(400, "a category needs a title")
 
@@ -2992,7 +3024,9 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
             "or one typography key",
         )
 
-    label = (req.label or "").strip()
+    # Wave C, second pass: the fork's label reaches the skin file, the transport
+    # label and the index, so it is the same display string as `put_skin`'s.
+    label = _bounded_text(req.label, field="label", limit=MAX_TITLE_CHARS)
 
     with _index_lock():
         try:
@@ -3577,7 +3611,21 @@ def _validate_bundle_skins(req: PackImportRequest) -> list[dict[str, Any]]:
         dark = _normalise_palette(entry.get("dark") or {}, what=f"dark palette of '{clean}'")
         typography = _normalise_typography(entry.get("typography") or {})
         label = entry.get("label")
-        label_text = label.strip() if isinstance(label, str) and label.strip() else clean
+        label_text = clean
+        if isinstance(label, str) and label.strip():
+            try:
+                label_text = _bounded_text(label, field="label", limit=MAX_TITLE_CHARS)
+            except HTTPException as exc:
+                raise HTTPException(400, f"skin '{clean}': {exc.detail}") from exc
+        # A bundle may also carry a description of its own. It is a display string
+        # just like the label, so it gets the same bound and the same named refusal
+        # in the dry run — never a silent drop of an oversized field.
+        description = entry.get("description")
+        if isinstance(description, str) and description.strip():
+            try:
+                _bounded_text(description, field="description", limit=MAX_DESCRIPTION_CHARS)
+            except HTTPException as exc:
+                raise HTTPException(400, f"skin '{clean}': {exc.detail}") from exc
         # The label becomes the skin file's `description:` — and the writer
         # refuses a control character there. Refuse it HERE too, so the preview
         # (which writes nothing) is where the user learns the bundle is broken.
@@ -3632,8 +3680,7 @@ def _bundle_category_records(req: PackImportRequest) -> list[dict[str, str]]:
         cid = _slugify(str(entry.get("id") or ""))
         if not cid:
             continue
-        title = entry.get("title")
-        title = title.strip() if isinstance(title, str) and title.strip() else cid
+        title = _bounded_text(entry.get("title"), field="title", limit=MAX_TITLE_CHARS) or cid
         records.append({"id": cid, "title": title})
     return records
 
