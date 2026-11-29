@@ -5,6 +5,38 @@ Notable changes to Chroma are documented here. This project uses
 
 ## [Unreleased]
 
+## [2.11.2] - 2026-11-29
+
+### Fixed
+
+- **Display strings are bounded, refused by name, before any write.**
+  `MAX_TITLE_CHARS = 80` for a category `title` and a skin `label`,
+  `MAX_DESCRIPTION_CHARS = 600` for a `description`. Applies to category create
+  and rename, `put_skin`, `import_skin`, `duplicate_skin`, and both bundle paths
+  — a bundle's skin labels, descriptions and category titles now fail the dry run
+  exactly as they would fail the import. Refused, never truncated.
+- **The acceptance test that restarts a child process** now reports the child's
+  stdout and stderr when it prints no JSON, instead of raising a bare
+  `JSONDecodeError` (the finding CI's pinned gate reported).
+
+## [2.11.1] - 2026-11-29
+
+### Fixed
+
+- Trash purge takes the retention clock from one place; the overrides file is
+  mutated under its own lock; a dark palette merges onto its own base, not the
+  light one; `PUT /categories/order` is bounded and refuses a partial list.
+- The pane's reset path words a 404 for what it is.
+
+## [2.11.0] - 2026-11-29
+
+### Added
+
+- **Category lifecycle:** create, rename, delete and reorder user categories, with
+  skins assigned to them on the index record and twelve built-in ids reserved.
+- **Restart durability:** category order, overrides and pack records survive a
+  backend restart; the index is written before it is read.
+
 ## [2.10.2] - 2026-11-24
 
 Full adversarial hardening pass across backend integrity, frontend UX flows,
