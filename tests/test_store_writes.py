@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from chroma import chroma_store
+from chroma import chroma_skin_files, chroma_store
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,6 +41,19 @@ DARK = {"ui_accent": "#8fb8de", "background": "#0b1520"}
 
 def _index_bytes(skins: Path) -> bytes:
     return (skins / chroma_store.SIDECAR_DIRNAME / chroma_store.INDEX_FILENAME).read_bytes()
+
+
+def _index_json(raw: bytes) -> dict[str, object]:
+    """Parse index bytes, keeping the payload in the failure message.
+
+    A bare ``json.loads`` in an assertion reports "Expecting value: line 1
+    column 1" and throws away the only useful evidence: what the file actually
+    contains. This says so, and it is the one place the parse can fail.
+    """
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"the index is not valid JSON: {exc}\nraw bytes: {raw!r}") from exc
 
 
 def _skin_files(skins: Path) -> dict[str, bytes]:
@@ -58,7 +71,7 @@ def test_write_owned_skin_writes_the_record_and_both_transports(tmp_path):
     skins = tmp_path / "skins"
     skins.mkdir()
 
-    name, record = chroma_store.write_owned_skin(
+    name, record = chroma_skin_files.write_owned_skin(
         skins, "Alpine Morning", LIGHT, DARK, label="Alpine Morning", category="calm"
     )
 
@@ -83,7 +96,7 @@ def test_write_owned_skin_writes_the_record_and_both_transports(tmp_path):
     assert "name: 'alpine-morning-dark'" in dark_text
     assert dark_text.count("#8fb8de") == 1 and "#4a7fb5" not in dark_text
 
-    index = json.loads(_index_bytes(skins))
+    index = _index_json(_index_bytes(skins))
     assert list(index) == ["alpine-morning"]
     assert index["alpine-morning"] == record
     assert record["source"] == "chroma"
@@ -101,27 +114,27 @@ def test_a_failed_transport_write_rolls_everything_back(tmp_path, monkeypatch):
     """
     skins = tmp_path / "skins"
     skins.mkdir()
-    chroma_store.write_owned_skin(skins, "seeded", LIGHT, DARK, label="Seeded")
+    chroma_skin_files.write_owned_skin(skins, "seeded", LIGHT, DARK, label="Seeded")
     index_before = _index_bytes(skins)
     files_before = _skin_files(skins)
 
-    real_write = chroma_store.atomic_write_text
+    real_write = chroma_skin_files.atomic_write_text
 
     def flaky(path, text):
         if str(path).endswith("-dark.yaml"):
             raise OSError("disk full (simulated)")
         return real_write(path, text)
 
-    monkeypatch.setattr(chroma_store, "atomic_write_text", flaky)
+    monkeypatch.setattr(chroma_skin_files, "atomic_write_text", flaky)
 
     with pytest.raises(OSError) as caught:
-        chroma_store.write_owned_skin(skins, "second", LIGHT, DARK, label="Second")
+        chroma_skin_files.write_owned_skin(skins, "second", LIGHT, DARK, label="Second")
 
     # The useful cause survives the rollback, named for the file that failed.
     assert "second-dark.yaml" in str(caught.value)
     assert _skin_files(skins) == files_before, "a file from the failed call was left behind"
     assert _index_bytes(skins) == index_before, "the index was not restored byte for byte"
-    assert "second" not in json.loads(index_before)
+    assert "second" not in _index_json(index_before)
 
 
 def test_a_core_name_is_stepped_around_not_refused(tmp_path):
@@ -138,13 +151,13 @@ def test_a_core_name_is_stepped_around_not_refused(tmp_path):
     existing.write_text("name: 'dracula'\ndescription: 'the built-in'\n", encoding="utf-8")
     before = existing.read_bytes()
 
-    name, _record = chroma_store.write_owned_skin(skins, "Dracula", LIGHT, DARK, label="Dracula")
+    name, _record = chroma_skin_files.write_owned_skin(skins, "Dracula", LIGHT, DARK, label="Dracula")
 
     assert name == "dracula-2"
     assert (skins / "dracula-2.yaml").is_file()
     assert (skins / "dracula-2-light.yaml").is_file()
     assert existing.read_bytes() == before
-    assert list(json.loads(_index_bytes(skins))) == ["dracula-2"]
+    assert list(_index_json(_index_bytes(skins))) == ["dracula-2"]
 
 
 def _child_program() -> str:
@@ -227,7 +240,7 @@ def test_two_processes_cannot_hold_the_name_at_once(tmp_path):
 
     def attempt() -> None:
         try:
-            outcome["value"] = chroma_store.write_owned_skin(
+            outcome["value"] = chroma_skin_files.write_owned_skin(
                 skins, "shared", LIGHT, DARK, label="Shared"
             )
         except BaseException as exc:  # noqa: BLE001 - the type is the assertion

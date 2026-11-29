@@ -172,6 +172,8 @@ def _blocked_import_probe() -> str:
             "import chroma",
             "import chroma.chroma_store as store",
             "print('IMPORTED', store.__file__)",
+            "import chroma.chroma_skin_files as skin_files",
+            "print('IMPORTED', skin_files.__file__)",
             "print('FASTAPI', 'fastapi' in sys.modules)",
         ]
     )

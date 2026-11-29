@@ -38,6 +38,8 @@ from typing import Any
 # tests import it as a package member. Resolve the store ONCE, here, never per
 # call — a second store object would be a second set of constants and a second
 # thread lock, which is the defect this extraction exists to fix.
+# The skin-file writers live in `chroma/chroma_skin_files.py`: they import these
+# primitives, never the reverse, so the two contracts stay separable.
 try:  # package import (agent half, tests, tooling)
     from .. import chroma_store as _store
 except ImportError:  # loaded by path by the dashboard: no package to import from
@@ -51,6 +53,30 @@ except ImportError:  # loaded by path by the dashboard: no package to import fro
         _store = importlib.util.module_from_spec(_spec)
         sys.modules["chroma_store"] = _store
         _spec.loader.exec_module(_store)
+
+# The skin-file writers are resolved the SAME way, for the SAME reason: the
+# dashboard loads this file by path, while the agent half and tests use the
+# package. One module object per path, never one per call.
+try:  # package import (agent half, tests, tooling)
+    from .. import chroma_skin_files as _skin_files
+except ImportError:  # loaded by path by the dashboard: no package to import from
+    import importlib.util
+    import sys
+
+    _skin_files = sys.modules.get("chroma_skin_files")
+    if _skin_files is None:
+        _skin_files_path = Path(__file__).resolve().parent.parent / "chroma_skin_files.py"
+        _spec = importlib.util.spec_from_file_location("chroma_skin_files", _skin_files_path)
+        _skin_files = importlib.util.module_from_spec(_spec)
+        sys.modules["chroma_skin_files"] = _skin_files
+        _spec.loader.exec_module(_skin_files)
+
+# The four writers keep their names and their callers; only the module they come
+# from changed. The wrappers below and `_http_refusals()` are untouched.
+dump_skin_yaml = _skin_files.dump_skin_yaml
+mint_owned_pair = _skin_files.mint_owned_pair
+refuse_control_characters = _skin_files.refuse_control_characters
+yaml_scalar = _skin_files.yaml_scalar
 
 # Constants are imported by name so no call site changes: `SIDECAR_DIRNAME`,
 # `TRANSPORT_PREFIX` and friends are read all over this file.
@@ -68,22 +94,18 @@ acquire_file_lock = _store.acquire_file_lock
 atomic_write_text = _store.atomic_write_text
 allocate_name = _store.allocate_name
 check_name_length = _store.check_name_length
-dump_skin_yaml = _store.dump_skin_yaml
 guard_name = _store.guard_name
 index_lock = _store.index_lock
 index_path = _store.index_path
 is_unsafe_name = _store.is_unsafe_name
-mint_owned_pair = _store.mint_owned_pair
 quarantine_index = _store.quarantine_index
 read_index = _store.read_index
 read_index_for_update = _store.read_index_for_update
-refuse_control_characters = _store.refuse_control_characters
 refuse_derived_name = _store.refuse_derived_name
 refuse_reserved_prefix = _store.refuse_reserved_prefix
 release_file_lock = _store.release_file_lock
 slugify = _store.slugify
 write_index = _store.write_index
-yaml_scalar = _store.yaml_scalar
 
 HERMES_HOME: Path | None = None
 """An explicit override for <hermes home>.
@@ -124,7 +146,7 @@ def _home() -> Path:
 def _refuse_control_characters(text: str, field: str) -> None:
     """Refuse a control character in a string that becomes skin file content.
 
-    The rule and its reasoning live in `chroma_store.refuse_control_characters`
+    The rule and its reasoning live in `chroma_skin_files.refuse_control_characters`
     now (P2), because the agent half writes the same files. The name stays here
     because the pack preview calls it BY THIS NAME, and the store refuses with
     `StoreRefused` — `_http_refusals` re-attaches this route's own 400 with the
@@ -149,7 +171,7 @@ def _yaml_scalar(value: Any, field: str = "value") -> str:
 def _dump_skin_yaml(data: dict[str, Any]) -> str:
     """Serialise the known skin shape: top-level scalars plus string->string maps.
 
-    The body moved to `chroma_store.dump_skin_yaml` (P2) so the agent half writes
+    The body moved to `chroma_skin_files.dump_skin_yaml` (P2) so the agent half writes
     the byte-identical file; this wrapper keeps the name the routes and tests
     call and turns the store's refusal back into the `HTTPException(400)` a label
     with a control character has always raised here.
@@ -3119,7 +3141,7 @@ def _mint_owned_pair(
 ) -> None:
     """Write the per-mode gateway transports for an owned skin.
 
-    The body moved to `chroma_store.mint_owned_pair` (P2) so the agent half mints
+    The body moved to `chroma_skin_files.mint_owned_pair` (P2) so the agent half mints
     the same pair as the routes, and the name stays because the call sites and
     the tests address it by module attribute. The WRITER is passed through from
     this module's ``_atomic_write_text``: rebinding that global is how the
