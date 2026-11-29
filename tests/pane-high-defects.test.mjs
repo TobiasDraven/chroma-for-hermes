@@ -390,3 +390,49 @@ test('R4-F7: a toast after the refresh await is suppressed once the pane is gone
   assert.ok(!notifications.some(n => /Pack exported/.test((n && (n.title || n.message)) || '')),
     'a dead pane must not announce an action whose refresh landed after unmount')
 })
+
+test('R5-F8b: a reset 404 does not claim the palette is missing', async () => {
+  const { context } = await loadPlugin()
+  const reset = context.overrideFailureNotice({ status: 404, message: "'x' has no override to reset" }, 'reset', 'override')
+  assert.match(reset.message, /nothing to reset|no saved override/i,
+    'a reset with no saved override is not an error about the palette')
+  assert.doesNotMatch(reset.message, /no authored palette/i,
+    'the authored palette is fine, so it must not be called missing')
+
+  const save = context.overrideFailureNotice({ status: 404, message: "'x' has no skin file" }, 'save', 'skin')
+  assert.match(save.message, /no authored palette/i,
+    'a genuinely missing skin file still gets the authored-palette notice')
+})
+
+test('R4-F4b: the pack row names its missing skins and carries the advice', async () => {
+  const { context } = await loadPlugin()
+  const row = context.PackRow({
+    pack: { name: 'Earth', slug: 'earth', memberCount: 3, members: ['a'], missing: ['b', 'c'] },
+    busy: false, onExport() {}, onDelete() {}
+  })
+  const chip = collect(row).find(n => n.props && n.props.children === '2 missing' && typeof n.props.title === 'string')
+  assert.ok(chip, 'the pack row offers the missing chip')
+  assert.match(chip.props.title, /The pack record names skins whose files are gone: b, c/,
+    'R4 wording and the member names must both survive on the chip')
+  assert.match(chip.props.title, /Re-import it/, 'the ready-made advice must still be there')
+})
+
+test('R5-F6b: an export answer without a count never says undefined', async () => {
+  const notifications = []
+  const hook = stateHook({ 18: { real: { name: 'real', label: 'Real', source: 'owned', colors: { background: '#111111' } } } })
+  const { context } = await loadPlugin({
+    stubbed: { useState: hook.useState },
+    host: { notify: n => notifications.push(n) }
+  })
+  register(context, path => path === 'export'
+    ? Promise.resolve({ skins: [], filename: 'x.yaml', files: [{ yaml: 'a' }] })
+    : Promise.resolve({ skins: [], overrides: {}, packs: [], categories: [] }))
+  const button = byText(context.ThemePicker({}), 'Export all')
+  assert.ok(button && button.props.disabled === false, 'the pane offers Export all')
+  await button.props.onClick()
+  await tick()
+  const toast = notifications.find(n => /Exported/.test((n && n.message) || ''))
+  assert.ok(toast, 'the export still raises its toast')
+  assert.match(toast.message, /Exported 0/, 'a partial answer is counted as zero')
+  assert.doesNotMatch(toast.message, /undefined/, 'no undefined may reach the toast')
+})

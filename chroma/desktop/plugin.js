@@ -2439,9 +2439,19 @@ function overrideFailureNotice(error, action, door) {
   const where = door === 'skin' ? 'skin' : 'override'
   if (isMissingRoute(error)) {
     const rawDetail = error && error.message ? String(error.message) : ''
-    // A 404 also means a scene's authored palette file is absent. No restart
-    // creates that file, so this case gets its own, actionable sentence (R5 F8).
-    if (/has no skin file|not a skin Chroma manages|has no override to reset/i.test(rawDetail)) {
+    // Two different 404s, two different facts. A missing skin FILE means nothing
+    // Chroma wrote exists to edit; no override means the authored palette is fine
+    // and there is simply nothing saved on top of it. Saying the first when the
+    // second is true sends the user to import a skin they already have.
+    if (/has no override to reset/i.test(rawDetail)) {
+      return {
+        kind: 'info',
+        title: 'Nothing to reset',
+        message: 'This scene has no saved override',
+        detail: 'The authored palette is untouched. Edit the scene and save to make an override.'
+      }
+    }
+    if (/has no skin file|not a skin Chroma manages/i.test(rawDetail)) {
       return {
         kind: 'error',
         title: what + ' did not run',
@@ -5366,9 +5376,14 @@ const PACK_SECTION_CLASS = 'flex flex-col gap-1 rounded border border-(--ui-stro
  *  actions. A pack that lost members says so — it is never rendered as whole. */
 function PackRow({ pack, busy, onExport, onDelete }) {
   const missing = packMissing(pack)
-  // The chip used to state only the fact; the ready-made notice also names the
-  // way out. Render its advice so the user can act on it (R5 F15).
-  const missingNotice = packMissingNotice(pack)
+  // The chip states the fact AND names the members: `missing` is the only place
+  // the names exist, and the ready-made notice is advice, not a replacement for
+  // them (R5 F15 without losing R4's wording). Built only when there is one.
+  const missingNotice = missing.length ? packMissingNotice(pack) : null
+  const missingNames = missing.length ? missing.join(', ') : ''
+  const missingAdvice = missingNotice
+    ? [missingNotice.title, missingNotice.message, missingNotice.detail].filter(Boolean).join(' ')
+    : ''
   const slugName = pack.slug || slug(pack.name) || 'pack'
   return jsxs('div', { className: PACK_ROW_CLASS, 'data-pack': slugName, children: [
     jsxs('div', { key: 'id', className: 'min-w-0', children: [
@@ -5378,16 +5393,16 @@ function PackRow({ pack, busy, onExport, onDelete }) {
     missing.length
       ? jsx('span', {
           key: 'missing',
-          title: missingNotice ? (missingNotice.title + ' — ' + missingNotice.message + ' ' + missingNotice.detail)
-            : ('The pack record names skins whose files are gone: ' + missing.join(', ')),
+          title: 'The pack record names skins whose files are gone: ' + missingNames
+            + (missingAdvice ? ' — ' + missingAdvice : ''),
           className: 'shrink-0 rounded px-1 text-[0.5625rem]',
           // Warning colour and its 15% fill are inline, not host utilities.
           style: { color: 'var(--ui-warn)', backgroundColor: 'color-mix(in srgb, var(--ui-warn) 15%, transparent)' },
           children: missing.length + ' missing'
         })
       : null,
-    missingNotice
-      ? jsx('span', { key: 'missing-advice', className: 'sr-only', children: missingNotice.detail })
+    missingAdvice
+      ? jsx('span', { key: 'missing-advice', className: 'sr-only', children: missingAdvice })
       : null,
     jsxs('div', { key: 'actions', className: 'flex shrink-0 items-center gap-1', children: [
       jsx('button', {
@@ -6111,9 +6126,10 @@ function ThemePicker() {
       // The backend counts what it wrote under `count` and what it could not read
       // under `unreadable`. Naming both keeps the toast honest about its scope.
       const unreadable = payload && Array.isArray(payload.unreadable) ? payload.unreadable : []
+      const counted = payload && Number.isFinite(payload.count) ? payload.count : 0
       host.notify({
         kind: 'info',
-        message: 'Exported ' + payload.count + ' skins as ' + art.filename
+        message: 'Exported ' + counted + ' skins as ' + art.filename
           + (unreadable.length ? ' — ' + unreadable.length + ' unreadable' : '')
       })
     } catch (e) {
