@@ -51,11 +51,26 @@ Batches (one writer per file, one commit each):
 |---|---|---|---|
 | — | — | — | *(none yet)* |
 
-## Open lane claims awaiting my verification
+## Lane claims — verified, and what is genuinely still open
 
-R4 findings 2, 4, 5, 7; R5 findings F4-F17. Each is checked before it enters the tables
-above, because a lane that invents one finding has devalued the rest and only the code can
-tell which is which.
+**Verified and FIXED in this campaign (`6d4c8c7`)**, each with a node test that is red
+without the change (`tests/pane-high-defects.test.mjs`):
+
+| Finding | Severity | Defect | Fix |
+|:--|:--|:--|:--|
+| R4 F2 | HIGH | `importTweakcn` wrote `IMPORTED_SKINS`, called `config.set` and applied a scene after an `await` with no liveness check — a torn-down pane mutated the catalog and the host | returns when `ownedAlive.current` is false, after each await and in the catch |
+| R5 F4 | HIGH | `Export all` enabled on `Object.keys(owned).length`, but `GET /export` walks the index, so a user with only local skins was offered an action that always answered "export returned no files" | counts INDEXED rows only; the title states the number |
+| R5 F5 | HIGH | `Save filter as pack` sent every visible name, and the default filter shows the catalogue, so the request carried names `_owned_record` answers 404 for | members are `visibleSkins ∩ owned`; the empty case says "No owned skins in the current filter" |
+
+F1, F2 and F3 of R5 were closed in the earlier batches (`T1`, `T2`, `T3` above).
+
+**Still open, and why that is not a lie in this file.** R4 F4 (MEDIUM, no catch on the
+apply path), F5 (LOW, module globals never released), F6 (LOW, unusable-skin notice on
+array identity) and F7 (MEDIUM, manage actions with no unmount guard) and R5 F6-F15
+(MEDIUM/LOW, message wording) are open. None is CRITICAL or HIGH, so the campaign's exit
+criterion 1 holds — but "no HIGH left" is not "nothing left", and the next pass should
+start at F7: it is the same class as R4 F2, which is closed, so the one-line guard the
+import path now uses belongs at its eight remaining call sites.
 
 ## Fix batches — state of play
 
