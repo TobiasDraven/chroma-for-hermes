@@ -82,10 +82,10 @@ Ordered by user impact, not by ease.
    may promise only what a control can do; naming the path is the smaller, truer fix.
    **The general rule stays in R5's brief:** every notice is checked against the controls
    that exist.
-8. **Docs and spec drift.** The contract (§3 item 4, `docs/AGENT-CONTRACT.md`) and `DELEGATEDAGENTS.md` both still
-   describe the retired `hermes-boot-*` writes, which the code has not done since
-   2026-11-15; `requires_hermes` may be lower than the code needs. The *contract* is
-   wrong, not just the prose.
+8. **Docs and spec drift.** The contract (§3 item 4, `docs/AGENT-CONTRACT.md`) still
+   described the retired `hermes-boot-*` writes, which the code has not done since
+   2026-11-15, and `requires_hermes` may be lower than the code needs. The *contract* was
+   wrong, not just the prose. Fixed 2026-11-29 in the same change that made it the only copy.
 
 ## Shape of the campaign
 
@@ -212,10 +212,12 @@ lifecycle closes in the release that precedes agent authoring.
 2. Full battery green from a clean clone, counts recorded against the baseline.
 3. No new gate that cannot run. An accepted gate name is one of: a documented acceptance
    command (the contract §5 "How to verify anything", `docs/SPEC.md` §verification), a real `scripts/*.py`, a CI job
-   name, or `hermes plugins validate <path>`. **R6 must fix every `hermes plugins validate .`**
-   — the plugin lives in `chroma/`, so `.` at the repo root fails. That is a documented command
-   that cannot run. The root `AGENTS.md` has already been reduced to a pointer at
-   `docs/AGENT-CONTRACT.md` (2026-11-29), so the contract now has one home. **`package.json` is forbidden** as a gate
+   name, or `hermes plugins validate <path>`. **R6 found the root-level
+   validate form in the contract's gate list**, which cannot run — the plugin
+   lives in `chroma/`, so `.` at the repo root fails. Both root copies were
+   corrected, then collapsed: the contract now has one home at `docs/AGENT-CONTRACT.md`,
+   and `AGENTS.md` and `DELEGATEDAGENTS.md` are pointers to it.
+   **`package.json` is forbidden** as a gate
    registry (the contract §3) and is not one.
 4. `hermes plugins validate C:/DEV/hermes-theme-picker/chroma` PASSED (local only — CI
    cannot run it, `ci.yml:100-106`); CI green on all five jobs, with the rigour job green

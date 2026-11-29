@@ -13,6 +13,25 @@ hand, and they drifted: the root one still mandated writing the app's `hermes-bo
 after the code stopped writing them. A pointer cannot drift. The root files now hold nothing but
 the way in.
 
+## 0. What this repository is, and one caveat about your own context
+
+**Project:** Chroma for Hermes — a theme-picker plugin for Hermes Desktop. A hard fork of
+`jdtimothy/hermes-theme-picker` (MIT). Plugin id `chroma`; the manifest is `plugin.yaml` and the
+version lives in `VERSION`. Upstream is a different project now — do not "sync" with it by reflex.
+
+**The package is `chroma/`, not the repo root (2026-10-23).** The catalog installs it with
+`subdir: chroma`, and the host sparse-clones only that directory. Every path in this file says
+`chroma/...` for that reason; a command that runs from the root must name `chroma` explicitly
+(`hermes plugins validate chroma`).
+
+**Measured caveat (2026-10-16), and it decides how you brief a child.** Hermes documents that a
+delegated subagent inherits the workspace's context files automatically. Two subagents working in
+this repository reported that **nothing was embedded in their prompts** — they had to read the
+handbook from disk. So the rule is: keep the rules in this one file, **and name this file in every
+brief you write**. Ask a child which context files it was given rather than assuming. A pointer at
+the root is the way in for tooling that looks for `AGENTS.md`; it is not a guarantee that a child
+ever reads it.
+
 ---
 
 ## 1. The rule that breaks everything
@@ -78,12 +97,13 @@ rigour.yml                quality gates; committed; NEVER tuned to make a check 
    `regenerate.py` writes the build with LF. The template may be CRLF in your working tree; the
    committed build is LF. An earlier version of this section said "preserve CRLF" — `.gitattributes`
    and the generator have the last word, so do not chase a CRLF diff.
-4. **One class of localStorage key may be written: Chroma's own `chroma-*` keys.** The app's
-   appearance keys — `hermes-desktop-*` theme/mode/profile and the `hermes-boot-*` boot hints —
-   are **read-only** here: the provider paints and persists, and Chroma only reads the seed on
-   first run. Writing them was the behaviour the catalog review rejected in 2.10.0, and the
-   renderer was changed so it no longer needs a mirror (`docs/DISCLOSURE.md`, "What it touches").
-   Never invent a *new* app-owned key, and never write an existing one.
+4. **Only Chroma's own `chroma-*` keys may be written.** The renderer writes ten of them through
+   `ctx.storage` (localStorage fallback). App-owned `hermes-desktop-*` and `hermes-boot-*` keys
+   are read only: the legacy theme store is copied once into Chroma's own store behind the
+   seeded marker, and theme/mode/profile keys are a fallback in `readAppearance` whenever
+   Chroma has no saved value (`desktop/plugin.template.js`). Never write an app-owned key;
+   Desktop's ThemeProvider owns them. See `docs/SPEC.md` §"Storage keys" and
+   `docs/DISCLOSURE.md` §2.
 5. **No backtick string in the plugin source may look like shell.** The plugin catalog's security
    scan reads SOURCE TEXT, not semantics. Its `inline_shell_exec` pattern matches a backtick that
    is preceded by an exclamation mark (the *Skills* inline-shell auto-exec DSL,
