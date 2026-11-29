@@ -178,7 +178,7 @@ New file: `tests/aria.test.mjs`. It must fail against the current build.
 
 `node --test tests/*.test.mjs` · `python -m pytest tests/ -q` · `check-packs` ·
 `check-package` · `check-host-classes` (exit 0) · `regenerate` deterministic ·
-`hermes plugins validate .` · **`rigour check --ci`** — new branches land in
+`hermes plugins validate chroma` · **`rigour check --ci`** — new branches land in
 `ThemeCard`, `EditorModal` and `ModalShell`; record the finding list (not the score
 band) and adjudicate any new HIGH in `docs/TASKS.md`, as the repo does.
 

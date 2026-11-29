@@ -9,7 +9,7 @@
   <a href="chroma/LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
   <img alt="Version 2.10.2" src="https://img.shields.io/badge/version-2.10.2-6f42c1">
   <img alt="94 skins" src="https://img.shields.io/badge/skins-94-ff5fa2">
-  <img alt="303 JS tests" src="https://img.shields.io/badge/tests-303%20JS-2ea44f">
+  <img alt="JS suite" src="https://img.shields.io/badge/tests-JS%20suite-2ea44f">
   <img alt="Platforms" src="https://img.shields.io/badge/desktop-Windows%20%7C%20macOS%20%7C%20Linux-4c8eda">
 </p>
 
@@ -85,17 +85,21 @@ Full, code-cited evidence is in [`docs/DISCLOSURE.md`](docs/DISCLOSURE.md).
 
 - **Network:** one outbound `GET`, only when you paste a TweakCN preset name or
   URL into the import box. The reachable endpoint set is
-  `https://tweakcn.com/r/themes/<name>.json`: other hosts, plain `http` and
-  malformed URLs are refused, and the URL is rebuilt from the preset slug. No
-  credential, cookie or authorisation header is sent; the response is parsed
-  as JSON and never evaluated. No telemetry, analytics, update check or remote
-  code.
+  `https://tweakcn.com/r/themes/<name>.json`: bare names and page URLs on
+  `tweakcn.com` or `www.tweakcn.com` are accepted and rebuilt to it; other
+  hosts, plain `http` and malformed URLs are refused. No credential, cookie or authorisation header is sent; the response is parsed
+  as JSON and never evaluated. With the optional backend mounted, the pane
+  also calls its own `/api/plugins/chroma/` routes over `ctx.rest` on
+  localhost to browse, edit and import; no other outbound traffic exists.
+  No telemetry, analytics, update check or remote code.
 - **Appearance:** applying a skin is a hand-off to Hermes Desktop's own
   ThemeProvider through the SDK (`setTheme` / `setMode`, `requestTheme` outside
   React; `previewTheme` / `clearThemePreview` for previews). Chroma writes no
   CSS token, root attribute, native-chrome hook or boot hint. No `hermes-boot-*`
   key appears anywhere in the renderer, and no `hermes-desktop-*` key is
-  written; those keys are only read as a one-shot seed for older installs. The
+  written. Those keys are read only: the legacy theme store as a one-shot seed
+  into Chroma's own key, and theme/mode/profile keys as a live fallback in
+  `readAppearance` whenever Chroma has no saved value. The
   upstream SDK-gap request is `NousResearch/hermes-agent#156281`.
 - **Storage:** ten plugin-owned `chroma-*` keys through the host's `ctx.storage`
   (`hermes.plugin.chroma.*`) with a `chroma-*` localStorage fallback. Imported
@@ -141,8 +145,9 @@ docs/                      SPEC, ARCH, DECISIONS, TASKS, plans
   screenshots/             product screenshots used on this page
 VERSION                   version, mirrored into plugin.yaml
 CHANGELOG.md
-AGENTS.md                  the working contract for agents in this repository
-DELEGATEDAGENTS.md         the operational handbook, edited freely
+AGENTS.md                  pointer only — the way in for agent tooling
+docs/AGENT-CONTRACT.md     the binding contract for agents in this repository; the one file to edit
+DELEGATEDAGENTS.md         pointer only — kept because older notes cite the name
 rigour.yml                quality gates; committed; never tuned to make a check pass
 ```
 
@@ -158,8 +163,9 @@ hermes plugins validate chroma                            # host admission gate
 ```
 
 Use the **system** node for the syntax check. The Hermes-bundled node is first on `PATH` and its
-`node --test` reports "stdin is not a tty". The JS suite is **303/303**
-(`node --test tests/*.test.mjs`). The Python suite runs with
+`node --test` reports "stdin is not a tty". The JS suite runs with
+`node --test tests/*.test.mjs`; no count is quoted here, because it changes with
+every commit. The Python suite runs with
 `python -m pytest tests/ -q`; its test count moves as backend hardening cases
 land, so record the count at the exact commit you pin rather than quoting an
 older one.

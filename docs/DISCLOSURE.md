@@ -73,7 +73,8 @@ DELETE /packs/{slug}          POST   /trash/purge
 ```
 
 The pane works **with no backend at all**: applying, previewing and browsing
-are local. Import, export, rename, delete, duplicate, packs and overrides need
+are local. Import, export, rename, delete, duplicate, the skin editor
+(`PUT /skins/{name}`), categories, packs and overrides need
 the backend; the UI says so rather than claiming a sync that did not happen.
 The route semantics, including orphan and force-delete rules, are in
 `docs/SPEC.md` §"Backend contract".
@@ -204,15 +205,21 @@ constraining layout must be an inline style, which no host rebuild can drop.
 
 ## 7. Compatibility
 
-`requires_hermes: ">=0.22.2"` (`chroma/plugin.yaml`, catalog entry) — the floor
-the plugin has actually proven, walked by hand on Windows 11 against Desktop
-0.22.2 (`docs/CATALOG-SUBMISSION.md`, rule 14).
+`requires_hermes: ">=0.22.2"` (`chroma/plugin.yaml`, catalog entry) is a
+source-level compatibility floor: the SDK seams Chroma uses — `THEMES_AREA`,
+`host.onEvent`, `useTheme().setTheme/setMode`, `previewTheme` /
+`clearThemePreview` and plugin `ctx.storage` / `ctx.rest` — are present in
+Desktop 0.22.2 source (`apps/desktop/src/sdk/index.ts`,
+`apps/desktop/src/themes/context.tsx`, `apps/desktop/src/plugins/kanban/plugin.tsx`
+at host tag `v0.22.2`), and its installer accepts `#subdir` and
+`tree/main/chroma` identifiers (`hermes_cli/plugins_cmd.py` at the same tag).
+This is source verification, not a hand-walk.
 
 | Platform | Coverage | Evidence |
 |----------|----------|----------|
-| Windows | CI tests + hand-walked (0.22.2, Windows 11) | `.github/workflows/ci.yml`; `docs/CATALOG-SUBMISSION.md`, rule 14 |
-| macOS | CI tests only | `.github/workflows/ci.yml` |
-| Linux | CI tests only | `.github/workflows/ci.yml` |
+| Windows | CI tests | `.github/workflows/ci.yml` |
+| macOS | CI tests | `.github/workflows/ci.yml` |
+| Linux | CI tests | `.github/workflows/ci.yml` |
 
-UNVERIFIED: macOS/Linux Desktop rendering has no hand-walk here — only the
-test matrix covers it.
+UNVERIFIED: no Desktop hand-walk record exists in this repository for any
+platform; the CI matrix covers tests, not rendering on a live desktop.

@@ -146,7 +146,7 @@ self-serve registry.
 
 UNVERIFIED: the catalogue has not been submitted — that status is read from
 `docs/CATALOG-SUBMISSION.md`; no catalogue PR was queried this session.
-UNVERIFIED: the recorded `hermes plugins validate .` result was not re-run this session; the local CLI
+UNVERIFIED: the recorded root-level admission-gate result was not re-run this session; the local CLI
 failed to start with `hermes: cannot recover dependency publication … run 'hermes pm repair'`.
 UNVERIFIED: the `requires_hermes: ">=0.22.0"` floor is taken from the drafted entry; it was not
 re-probed against a Hermes release this session.
@@ -485,7 +485,7 @@ $ python -c "import yaml;d=yaml.safe_load(open('.github/workflows/ci.yml'));prin
 jobs: ['test', 'build-is-current', 'contrast', 'rigour', 'host-classes']
 matrix: ['ubuntu-latest', 'macos-latest', 'windows-latest']
 
-$ hermes plugins validate .
+$ hermes plugins validate chroma    # historical CLI-failure transcript, not a manifest result
 hermes: cannot recover dependency publication: <hermes home>\installs\<install id>\publication.json: config changed after publication began; preserve it for manual recovery; run `hermes pm repair`
 
 $ <host checkout>/venv/Scripts/python.exe -B <script that calls hermes_cli.plugin_validate.validate_plugin_dir on this tree>

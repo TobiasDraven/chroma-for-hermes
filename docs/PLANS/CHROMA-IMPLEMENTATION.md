@@ -1,5 +1,10 @@
 # Chroma — Implementation Tracker
 
+**History note:** the admission-gate command below was first run while the
+package sat at the repo root; it is written here in its current form,
+`hermes plugins validate chroma`. The recorded results are those of the earlier
+run, not a new measurement.
+
 **Source of truth for F1–F6.** Updated in the SAME commit as each feature, never afterwards.
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · `[!]` blocked · `[-]` decided against
@@ -152,7 +157,7 @@ split the way it is, which is still load-bearing.
 - [ ] Backend change ⇒ **full Hermes restart**, not a rescan
 
 **Evidence:** backend 27/27; guard 9/9, importer 16/16, persistence 30/30;
-`hermes plugins validate .` → Validation passed.
+`hermes plugins validate chroma` → Validation passed.
 
 ---
 
@@ -281,7 +286,7 @@ measurements — the Captain's screen is the only thing that can settle them.
 
 **Evidence:** guard 9/9, importer 16/16, persistence 35/35, render-smoke 3/3,
 preview-pill 8/8, export 4/4; `node --check` clean; backend 34/34;
-`hermes plugins validate .` → Validation passed.
+`hermes plugins validate chroma` → Validation passed.
 
 ---
 
@@ -346,7 +351,7 @@ reused.
 
 **Evidence:** `tests/import-formats.test.mjs` 11/11, export 4/4, render-smoke
 3/3, surfaces 9/9, tweakcn-import 16/16, persistence 34/34, backend 34/34,
-`hermes plugins validate .` → Validation passed. `rigour scan` FAIL 45 —
+`hermes plugins validate chroma` → Validation passed. `rigour scan` FAIL 45 —
 identical to F3 (same severity breakdown, zero new finding types).
 
 ---
@@ -403,7 +408,7 @@ value — it is stated here rather than discovered later.
       conditional badge); tests and source prove the logic, not the pixels
 
 **Evidence:** persistence 34/34 (was 30 — 4 scope tests), guard 9/9, importer
-16/16, backend 34/34; `hermes plugins validate .` -> Validation passed.
+16/16, backend 34/34; `hermes plugins validate chroma` -> Validation passed.
 The load-bearing assertion is the NEGATIVE one:
 `a profile-scoped pick repaints locally and sends NO gateway broadcast` proves
 zero `config.set`, which a positive-only test could never do.
@@ -447,7 +452,7 @@ instrument that can.
 ## Review
 
 - [ ] Surfaces guard passes — nothing amputated
-- [ ] `hermes plugins validate .` still prints `Validation passed`
+- [ ] `hermes plugins validate chroma` still prints `Validation passed`
 - [ ] Every feature has named evidence (test output or endpoint result), not a claim
 - [ ] F5's limitation is written down, not glossed
 - [ ] A diff read asking one question: **what did I delete, and did I tell the Captain?**
@@ -466,7 +471,7 @@ node --test tests/tweakcn-import.test.mjs                       # importer (16)
 node --test tests/theme-persistence.test.mjs                    # apply/paint/gateway (34)
 /hermes/venv/Scripts/python -m unittest tests.test_plugin_api   # backend (34)
 rigour scan                                                     # zero-config gate (no rigour.yml in this repo; `check` exits 2)
-hermes plugins validate .                                       # catalog admission gate
+hermes plugins validate chroma                                       # catalog admission gate
 ```
 
 **The tests load `desktop/plugin.js`, not the template** — an unregenerated
@@ -515,7 +520,7 @@ Kept `AGENTS.md` and `docs/AGENT_INSTRUCTIONS.md`, which are tool-agnostic.
 **Evidence:** `rigour check --ci` → exit 1, FAIL, 16 violations, 37/100 with
 `structure-check` and `test-quality` PASS. The per-file probe unlocked by having a config,
 `rigour check --no-cache desktop/plugin.template.js` → exit 1, 55/100 (a subset score, so
-it is not comparable with the full-scan number). `hermes plugins validate .` → Validation
+it is not comparable with the full-scan number). `hermes plugins validate chroma` → Validation
 passed. 88 JS tests and 34 backend tests green.
 
 **A real finding that `check` surfaced and `scan` could not:** `skinToDesktopTheme` has
@@ -569,7 +574,7 @@ lowercase-only hex assertion was wrong about the contract, not the code.
 
 **Evidence at this commit:** scene-parity 4, tweakcn-import 16, import-formats 11,
 export 4, render-smoke 3, surfaces 9, preview-pill 10, persistence 35 = 92 JS
-tests, backend 34/34, `hermes plugins validate .` passed, scene parity identical.
+tests, backend 34/34, `hermes plugins validate chroma` passed, scene parity identical.
 
 **Remaining 13, and why they are a staged job rather than one commit:**
 `ThemeCard` 32, `vsCodeTheme` 23, `perform` 20, `stripJsonNoise` 16,

@@ -63,7 +63,7 @@ Twenty routes, all JSON, mounted by the host at `/api/plugins/chroma/`
 | `DELETE /skins/{name}` | refuses the active skin (409); moves the file and its per-mode transports to `_trash/`, never unlinks; drops the index entry. An **unindexed** file needs `force=true` (otherwise 409 — no record means Chroma cannot tell its own file from a hand-written one). A stale record with no file is dropped and reports `deleted: false` |
 | `POST /skins/rename` | one lock over file, identity fields and index; 400 if unchanged, 404 if the file is gone, 409 if the target exists; a failed index write rolls back both halves; returns `wasActive` so the pane can repair the gateway name |
 | `GET /export?name=` | one owned skin as YAML; no name → a bundle of all indexed files plus the index and an `unreadable` list, so one bad file cannot block the rest. YAML is byte-for-byte what the importer writes |
-| `GET /schema` | the editor's source of truth: six role groups, ten skin keys, two fonts, twelve category ids and the caps — data, not a copy in the pane |
+| `GET /schema` | the editor's source of truth: seven role groups, 43 roles and 43 `paletteKeys`, two fonts, the twelve built-in category ids and the caps — built in `get_schema()` from `EDITABLE_ROLES`, `EDITABLE_SKIN_KEYS`, `TYPOGRAPHY_KEYS`, `BUILTIN_CATEGORY_IDS`, not a copy in the pane |
 | `GET /skins/{name}` | one owned skin's both palettes and typography; an unowned or unknown name is 404 |
 | `PUT /skins/{name}` | rewrite a USER skin from a skin-keyed palette (a separate writer from the importer); built-in names are refused with a helpful 409; the category lives on the index record, never in YAML |
 | `GET /overrides` | read-only list of override records so the pane can mark edited scenes |
@@ -84,6 +84,33 @@ Route order is load-bearing only for static POST subpaths: `POST
 /skins/{name}` cannot shadow it. `POST /skins/duplicate` is also a static
 literal; the dynamic `/skins/{name}` pair uses GET/PUT, so method matching keeps
 them distinct.
+
+### Category lifecycle (2.10.2 shipped; 2.11.0 planned)
+
+Shipped routes: `GET /categories`, `POST /categories` and
+`DELETE /categories/{cat_id}` (table above), plus the `category` field on
+`PUT /skins/{name}` that files a skin under a user category. A create takes a
+title and slugifies an omitted id; refusals are named (400 for an unsafe id or
+empty title, 409 for a built-in or duplicate id). Delete removes only the
+sidecar record: no skin file or index entry is touched, and assigned skins fall
+back to their measured shelf. Built-in ids are refused with 409.
+
+**2.11.0 — planned, not in the twenty shipped routes:**
+
+- `PATCH /categories/{id}` — title only. The id is immutable because it is the
+  key held by every assignment; a built-in id is refused with 409.
+- `PUT /categories/order` — body `{ids: [...]}`. Every id must be a known user
+  category, exactly once; built-ins and a partial list are refused, the latter
+  with the missing id named (400).
+
+`order` is densified after create, delete and reorder as
+`len(BUILTIN_CATEGORY_IDS) + i` across the whole saved list, so no two records
+share an order. **Also planned in 2.11.0:** a title rename keeps every skin
+assignment, a delete confirms with the number of skins that will fall back,
+and a pack import reports a differing title as a conflict instead of
+overwriting the user's wording. Request and response shapes, refusals and
+acceptance lines are fixed in `docs/PLANS/PLAN-V2.2-CODE-REVIEW-CAMPAIGN.md`
+§"Stage 3".
 
 ## Skin specification
 

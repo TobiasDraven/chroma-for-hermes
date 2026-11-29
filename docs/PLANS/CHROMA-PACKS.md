@@ -22,9 +22,25 @@ This plan adds a **second** axis of grouping. They are independent and must stay
 | **Category** (shipped in 2.5.0) | a *measured* property of the palette: minimal, pastels, vibrant, muted, earth, terminal, nature, warm, orange, gold, cool, violet | computed by `sceneCategory()` from OKLCH, no human input | the "By theme" lens, and shelves |
 | **Pack** (this plan) | a *curated* product bundle: core + Earth + Cyberpunk + Zen + … | a human decision, recorded in the generator | the badge on a card, and the Theme Packs panel |
 
-A skin's category can never be edited by a user; its pack can. A pack is **not** a container: its
+A skin's measured category is computed by `sceneCategory()` and is never written to
+YAML, but a **user** category can be created, deleted and assigned to a skin; a
+pack has no edit route — it is curated in the generator and the pane only
+enables or disables it. A pack is **not** a container: its
 members stay ordinary skin files on disk, exactly as the editor plan (§ "a pack is metadata, not a
 container") already refused. Deleting a pack must never delete a skin.
+
+**Category lifecycle at 2.10.2 / planned in 2.11.0.** Shipped: `GET /categories`,
+`POST /categories`, `DELETE /categories/{cat_id}` and the `category` field of
+`PUT /skins/{name}`. Planned in **2.11.0** (not shipped at 2.10.2):
+`PATCH /categories/{id}` (title only; the id is immutable because assignments
+hold it, built-in ids refuse 409) and `PUT /categories/order` with body
+`{ids: [...]}` (each known user category once, no built-ins, a partial list
+refused 400 with the missing id named). After any create, delete or reorder,
+`order` is densified to `len(BUILTIN_CATEGORY_IDS) + i` across the whole saved
+list. Create needs only a title — the backend slugifies an omitted id — and
+delete touches no skin file; assigned skins fall back to their measured shelf.
+Request/response shapes and the rest of the lifecycle are fixed in
+`docs/PLANS/PLAN-V2.2-CODE-REVIEW-CAMPAIGN.md` §"Stage 3".
 
 ## 2. What the Captain asked for
 

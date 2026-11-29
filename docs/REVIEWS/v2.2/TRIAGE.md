@@ -1,0 +1,78 @@
+# V2.2 triage ledger
+
+Working ledger for Round 1 → Round 2. One row per finding, its lane severity, **my**
+severity after reverse-engineering it against the tree, and the fix batch that owns it.
+A finding enters this file only when I have opened the code and confirmed it; the lane's
+own report stays as written so the record shows what was claimed.
+
+Batches (one writer per file, one commit each):
+
+- **B1 backend** — `chroma/dashboard/plugin_api.py` (+ `tests/test_*.py`)
+- **B2 frontend** — `chroma/desktop/plugin.template.js` (+ `tests/*.test.mjs`), then `scripts/regenerate.py`
+- **B3 gates** — `scripts/`, `tests/` helpers, `ci.yml` pin
+- **B4 docs** — prose only
+- **S3 Stage 3** — category lifecycle, backend then frontend (rides B1/B2 file ownership)
+
+---
+
+## Verified so far
+
+| # | Lane | Lane sev | My sev | Finding | Evidence I reproduced | Batch |
+|---|---|---|---|---|---|---|
+| T1 | R5 F1 | critical | **CRITICAL** | Pack-import preview is dead: `groupImportPlan` reads `preview.plan` and `row.to`; the backend sends `skins: [{name,status,resolved}]` | `T:2231`, `T:2236` vs `B:3107`, `B:3122`. Consequence is worse than the lane knew: confirm refuses a collision with `409 … import the renamed bundle` (`B:3167-3171`) and the pane can never produce that bundle, so a colliding pack is a **hard dead end** | B2 (+ test) |
+| T2 | R5 F2 | high | **HIGH** | "Pack imported — N skin(s) written" reads `applied.applied`; the route returns `imported` | `T:2270` vs `B:3252-3257`. A successful 3-skin import says "0 skin(s) written" and then "Every skin … is now owned by you" in the detail | B2 |
+| T3 | R4 F1 | high | **MEDIUM-HIGH** | `refreshOwned()` mount effect has no `alive` guard; late resolutions `set*` on a dead pane and repopulate the shared `OWNED_GATEWAY` | `T:5619` has no cleanup while the schema effect has one (`T:5535-5572`); `listOwnedSkins` clears/repopulates module state unconditionally (`T:1405-1409`) | B2 |
+| T4 | R4 F3 | medium | **MEDIUM** | The 15 s TweakCN timeout is cleared before `response.text()`, so the body read is unbounded, and the controller is never aborted on unmount | `T:1122` timer, cleared in `finally` at `T:1129-1131`, `text()` at `T:1133` outside it | B2 |
+| T5 | R4 F6 | low | **LOW** | The unusable-skin warning is gated on array identity, not content, so it re-fires after every mutation and every reopen | `T:5754` memo key, `T:5758-5765` effect | B2 |
+
+### Round 1, second wave (R1, R2, R3, R6 landed; R7 still out)
+
+| # | Lane | Lane sev | My sev | Finding | What I opened | Batch |
+|---|---|---|---|---|---|---|
+| T6 | R3-1 | high | **HIGH** | A skin may take a derived transport's name. `_refuse_reserved_prefix` (`B:841-856`) reserves only `theme-picker-`, so `dark-lcars-light` is a legal skin name and its file IS the transport of owned skin `dark-lcars` (`B:2712-2718`, `B:2501`, `B:2036`) | verified by reading the guard: no `-light`/`-dark` check, and the pair mint writes exactly that path | B1a-1 |
+| T7 | R3-2 | high | **HIGH** | The duplicate allocator appends `-2`…`-50` AFTER the 64-char cap, so a 63-char base mints a 65-67 char name the writer accepts and every route refuses | lane reproduced with 300 allocations / 9 failures; shape matches `_free_duplicate_name` | B1a-1 |
+| T8 | R2-01 | critical | **CRITICAL** | `_ensure_owned_pairs` reads the index leniently and writes it back (`B:2701`, `B:2722-2724`), so a corrupt file is replaced by `{}` — every provenance record lost in one unguarded write | shape confirmed by reading; the lane reproduced the loss | B1a-2 |
+| T9 | R2-02 | high | **HIGH** | Two module instances (dashboard imports by path, agent imports the package) keep separate locks; duplicate/duplicate, rename/duplicate and pack-import/delete all returned success while losing a skin | no cross-process lock exists in the file (`grep msvcrt|fcntl|_file_lock` → nothing) | B1a-2 |
+| T10 | R2-04 | high | **HIGH** | No single owner sweeps a skin's sidecar footprint: rename leaves stale pack membership and gateway alias transports, and `overrides.json` is never swept | the absence is visible: `_trash_skin_group` moves files only | B1a-2 |
+| T11 | R1-1 | high | **HIGH** | `POST /import` with a colour bucket supplied as a list raises `AttributeError` (`B:702`, `B:742`) and surfaces as an unhandled 500; the model types the bucket as `Any` | lane reproduced with a real FastAPI client | B1a-1 |
+| T12 | R6-1..3 | high | **HIGH** | `hermes plugins validate .` cannot run from the root; the catalog entry pins `sha: 494770b` beside `version: "2.10.2"`; the delegated handbook and DECISIONS §11 still mandate app-key writes | `docs/catalog/chroma.yaml:4` read, and `494770b` confirmed as the pin | B4 |
+
+## Accepted, not fixed (with the reason)
+
+| # | Lane | Finding | Why it stays |
+|---|---|---|---|
+| A1 | R5 F3 | The trash is a destination with no in-pane control | **Captain's decision, 2026-11-29: reword, not a control.** The copy now names the folder (`159d177`). A restore/purge surface is a feature; V2.4 or later owns it. R5's suggested wording — "Chroma has no in-app restore" — is in B2's brief |
+| A2 | R2-03 | Process-death windows between the file write and the index write | A crash can leave an orphan file or a record pointing at nothing. Eliminating it needs a journal, which is a feature, not a fix. Accepted PROVIDED the read paths reconcile: an unindexed file lists as an orphan, a record without a file lists as missing, and nothing silently deletes. B1a-2 must confirm those three behaviours exist and add the missing one |
+| A3 | R1-2 | Unbounded pack export (5 000 members → 3.39 MB / 3.38 s) | Not a loop, not a timeout: a legitimate export of a legitimate bundle. Accepted with a cap on members (a 2 000-member pack is beyond any real use) rather than a streaming rewrite |
+
+## Rejected (the lane was wrong)
+
+| # | Lane | Claim | Why it fails |
+|---|---|---|---|
+| — | — | — | *(none yet)* |
+
+## Open lane claims awaiting my verification
+
+R4 findings 2, 4, 5, 7; R5 findings F4-F17. Each is checked before it enters the tables
+above, because a lane that invents one finding has devalued the rest and only the code can
+tell which is which.
+
+## Fix batches — state of play
+
+| Batch | Scope | State | Evidence |
+|---|---|---|---|
+| B2a | R4 (7) + R5 (6) frontend | **LANDED `20f9cc2`** | node --test 316/316; plugin.js regenerated, byte-stable on re-run, sha256 1b03e73c; check-package 433; check-packs OK; validate chroma passes |
+| B1a-1 | R1 + R3 identity/validation (7) | riding | — |
+| B4 | R6 docs (11) + GET /schema | riding | — |
+| B1a-2 | R2 atomicity (index write, cross-process lock, sidecar sweep) | queued behind B1a-1 | — |
+| Stage 3 | category PATCH + reorder, one owner | queued behind B1a-2 | — |
+| B3 | gates: build currency, pin delta, KEEP/ADD/DROP | queued last | R7 names the delta |
+
+Verified by me, not taken from the lane's report:
+- `groupImportPlan` reads `preview.skins` and seeds `choices` for every collision — and the
+  backend really does answer `{name, status, resolved}` with `resolved = _free_slug(...)` on a
+  collision (`B:3139`, `B:3138`), so the fix matches the contract rather than the report.
+- The mount ref re-arms at the top of the effect, so a StrictMode remount does not leave the
+  pane permanently refusing to refresh (the bug a naive `useRef(true)` + cleanup would create).
+- `listOwnedSkins(alive)` keeps its old signature: a caller that passes nothing still works.
+- The regenerate claim is true: my own run produced the same sha256 the lane reported.

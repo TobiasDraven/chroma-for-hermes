@@ -265,7 +265,7 @@ why step 3 exists. Two matching rules resolve by declaration order — and the o
 | JS suite | the editor modal renders the 2 × 6 contract; a colour edit updates the preview without a save |
 | **gallery visibility** | a saved copy is **visible in the picker with its colours, and still there after a Desktop restart** — the acceptance the review found missing, and the one that catches a save the user cannot see |
 | **pane-route table** | every action the pane can call exists on the backend (the "two surfaces" rule), read out of the shipped pane source |
-| validate | `hermes plugins validate .` passes (the catalog admission gate) |
+| validate | `hermes plugins validate chroma` passes (the catalog admission gate) |
 | rigour | `rigour check --ci` no new findings |
 | **clean-machine** | install from the git URL, restart, edit a skin, confirm the CLI sees it **and the picker still lists it** |
 

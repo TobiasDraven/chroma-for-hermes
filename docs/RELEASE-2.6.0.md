@@ -1,7 +1,9 @@
 # Chroma 2.6.0 — submission record
 
 Cut 2026-10-19. This is the record for the plugin-catalogue submission: what
-ships, what was proven, and what is knowingly accepted.
+ships, what was proven, and what is knowingly accepted. The gate command below
+is written in its current form (`hermes plugins validate chroma`); the recorded
+2.6.0 result was obtained when the package was still at the repo root.
 
 ## What ships
 
@@ -28,7 +30,7 @@ them in Appearance. Dropping them removed the entire missing-role defect class.
 | The pack contract holds | core exactly 30, every other pack 10–20, one pack and one family per skin, no empty family |
 | The default is the promise | `tests/pack-default.test.mjs` — 30 on a fresh install, a missing pack list never opens the catalogue, a pack adds exactly its own skins |
 | The generator is deterministic | a second run leaves `git status` clean |
-| The catalogue is valid | `hermes plugins validate .` passes |
+| The catalogue is valid | `hermes plugins validate chroma` passes |
 
 ## Gates at cut
 
@@ -39,7 +41,7 @@ them in Appearance. Dropping them removed the entire missing-role defect class.
 | Editor roles | all six change the applied theme (new `tests/editor-role-application.test.mjs`) |
 | Generator suite | 16 passed, 4 skipped |
 | `scripts/check-packs.py` | OK: contract holds |
-| `hermes plugins validate .` | Validation passed |
+| `hermes plugins validate chroma` | Validation passed |
 | GitHub CI (`8b9cadc`) | success — 3-OS matrix + build-is-current |
 | `rigour check --ci` | **24 violations, 28/100 — red** |
 

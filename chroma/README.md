@@ -78,7 +78,8 @@ skins. A skin belongs to exactly one pack and exactly one color family. See
 - **Python 3.9+** and `PyYAML` only if you want to regenerate the catalog (the
   generator calls `str.removeprefix`). They are not required to use the picker.
 - **`fastapi` and `pydantic`** if you want the Python half at all. The backend is
-  a FastAPI router and imports both (`dashboard/plugin_api.py:240-241`). Hermes
+  a FastAPI router which imports `fastapi` and `pydantic` at module scope
+  (`grep -nE '^(from fastapi|from pydantic)' chroma/dashboard/plugin_api.py`). Hermes
   ships them in its own dependency set, so a stock Hermes install already has
   them; a custom or slimmed install may need them present for the gateway-skin
   features (import, rename, export, delete) to work. The Desktop half does not

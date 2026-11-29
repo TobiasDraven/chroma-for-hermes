@@ -84,16 +84,18 @@ bounding box paints outside the circle, over the page background. Circle mode
 therefore moves the label into a caption UNDER the card, and centres the preview
 pill rather than anchoring it to the bottom edge, for the same reason.
 
-## 11. Storage keys: plugin-owned `chroma-*`, plus the app's own appearance keys
+## 11. Storage keys: plugin-owned `chroma-*` only *(superseded 2026-11-15)*
 
-The original rule read "`chroma-*` only". That was aspirational and the code
-never followed it. The picker must write the app's own `hermes-desktop-*`
-theme/mode/profile keys and the `hermes-boot-*` boot hints
-(`desktop/plugin.template.js:69-73`) so a contributed theme stays resolvable
-across a restart: Desktop reads that cache before plugins register, so omitting
-the write loses the theme at next startup. The corrected rule: write the
-plugin-owned `chroma-*` keys freely, mirror only the app keys the app already
-uses, and never invent a new app-owned key.
+The original rule read "`chroma-*` only". That was aspirational: earlier builds
+also wrote the app's own `hermes-desktop-*` theme/mode/profile keys and
+`hermes-boot-*` hints. **Superseded 2026-11-15 by the 2.10.0 provider-only
+rewrite:** handing appearance to Desktop's ThemeProvider made those writes both
+unnecessary and wrong. The current rule is the opposite of the one recorded
+here: the renderer writes only its ten `chroma-*` keys. App-owned keys are
+read only — the legacy theme store once, behind `chroma-imported-seeded-v1`,
+and theme/mode/profile keys as a live fallback in `readAppearance` when Chroma
+has no saved value. No app-owned key is written. See `docs/SPEC.md` §"Storage
+keys" and `docs/DISCLOSURE.md` §2.
 
 ## 12. Adopted the standard `rigour.yml` unmodified
 
