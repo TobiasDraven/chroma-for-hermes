@@ -2328,7 +2328,11 @@ class ImportRollbackAndStoreRepairTests(PackTestCase):
         self.assertTrue(result["ok"])
         import json as _json
 
-        on_disk = _json.loads(self.api._categories_path().read_text(encoding="utf-8"))["categories"]
+        try:
+            raw = _json.loads(self.api._categories_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.fail(f"the categories store is not readable JSON after an import: {exc}")
+        on_disk = raw["categories"]
         self.assertEqual([c.get("id") for c in on_disk if c.get("id")], ["noir"])
         self.assertEqual(
             [c.get("title") for c in on_disk if not c.get("id")],
