@@ -22,6 +22,7 @@ import re
 import shutil
 import tempfile
 import threading
+import unicodedata
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1875,8 +1876,19 @@ def _assign_dense_category_order(
     if ordered_ids is None:
         ordered = _sorted_categories(categories)
     else:
-        by_id = {str(c.get("id")): c for c in categories if isinstance(c.get("id"), str)}
-        ordered = [by_id[cid] for cid in ordered_ids]
+        # A store can hold two records under one id (a hand-repaired or legacy
+        # file). Collapsing them into a dict DROPPED one of them and answered
+        # 200, so the map keeps every record and the display order is applied
+        # per id, duplicates included, in their stored relative order.
+        by_id: dict[str, list[dict[str, Any]]] = {}
+        for record in categories:
+            key = record.get("id")
+            if isinstance(key, str):
+                by_id.setdefault(key, []).append(record)
+        ordered = []
+        for cid in ordered_ids:
+            ordered.extend(by_id.pop(cid, []))
+        ordered.extend(r for group in by_id.values() for r in group)
         ordered.extend(c for c in categories if not isinstance(c.get("id"), str))
     base = len(BUILTIN_CATEGORY_IDS)
     for index, record in enumerate(ordered):
@@ -1902,7 +1914,12 @@ def _category_title_conflicts(
     for cat in bundle_cats:
         cid = cat["id"]
         kept = titles.get(cid)
-        if cid not in seen and kept is not None and kept != cat["title"]:
+        # Compared in NFC: the same title typed on macOS arrives NFD and would
+        # otherwise be a conflict on EVERY import, one no rename could clear.
+        same = kept is not None and (
+            unicodedata.normalize("NFC", kept) == unicodedata.normalize("NFC", cat["title"])
+        )
+        if cid not in seen and kept is not None and not same:
             conflicts.append({"id": cid, "kept": kept, "offered": cat["title"]})
             seen.add(cid)
     return conflicts
@@ -2696,7 +2713,10 @@ def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
     A partial list is refused, never appended: PUT replaces the whole order and
     silently keeping unlisted records would put two of them on the same shelf.
     """
-    ids = [_slugify(value) for value in req.ids]
+    # Exact-first, like every other route: `_slugify` on the way in would rewrite a
+    # stored id it disagrees with (`my_cat` -> `my-cat`), and reorder would then refuse
+    # a list the pane had just read from GET /categories.
+    ids = [(value or "").strip() for value in req.ids]
     if not ids:
         raise HTTPException(400, "'ids' must name every user category")
     for cid in ids:
@@ -2714,6 +2734,10 @@ def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
         except IndexUnreadableError as exc:
             raise _category_error(exc) from exc
         known = _known_category_ids(categories)
+        ids = [_resolve_category_id(value, known) for value in ids]
+        if len(ids) != len(set(ids)):
+            duplicate = next(cid for cid in ids if ids.count(cid) > 1)
+            raise HTTPException(400, f"'{duplicate}' appears more than once in 'ids'")
         given = set(ids)
         unknown = sorted(given - known)
         if unknown:
@@ -3576,7 +3600,7 @@ def _import_bundle_categories(
     """Create the bundle's categories in ONE locked read-modify-write.
 
     Called INSIDE the pack-import transaction, before the skins are written, so a
-    later failure unwinds these bytes with `_restore_categories`. Idempotent: an id
+    later failure removes exactly those ids with `_undo_imported_categories`. Idempotent: an id
     already present with the same title is a no-op. A DIFFERENT title for an id
     the user already has is a conflict and is left alone — the pane may have
     renamed it, and an import must never undo the user's wording. Conflicts are
@@ -3606,21 +3630,52 @@ def _import_bundle_categories(
             existing = [
                 str(c.get("id"))
                 for c in _sorted_categories(categories)
-                if str(c.get("id")) not in added
+                if isinstance(c.get("id"), str) and str(c.get("id")) not in added
             ]
             ordered = _assign_dense_category_order(categories, existing + added)
             _write_categories_or_500(ordered)
 
 
-def _restore_categories(original_text: str | None) -> None:
-    """Best-effort restore of the categories store to its prior bytes (or absence)."""
+def _undo_imported_categories(added: list[str]) -> None:
+    """Remove exactly the categories a failed import created — nothing else.
+
+    This replaced a byte-snapshot rollback, and the difference is data loss. The
+    snapshot was read BEFORE `_categories_lock()` and written back after a later
+    failure, so every category a user created while the import ran was erased,
+    although its create had answered 200. Undo is now per-id, takes the same lock
+    as the create it undoes, and renumbers through the one order owner.
+    """
+    if not added:
+        return
+    doomed = set(added)
     try:
-        if original_text is None:
-            _unlink_quietly(_categories_path())
-        else:
-            _atomic_write_text(_categories_path(), original_text)
-    except OSError as exc:
-        logger.warning("chroma restore categories failed: %s", exc)
+        with _categories_lock():
+            try:
+                categories = _read_categories_for_update()
+            except IndexUnreadableError as exc:
+                logger.warning("chroma import undo skipped, categories unreadable: %s", exc)
+                return
+            kept = [c for c in categories if str(c.get("id")) not in doomed]
+            if len(kept) == len(categories):
+                return
+            existing = [str(c.get("id")) for c in _sorted_categories(kept)]
+            _write_categories_or_500(_assign_dense_category_order(kept, existing))
+    except (OSError, HTTPException) as exc:
+        logger.warning("chroma import undo failed, categories may keep an empty row: %s", exc)
+
+
+# faris: no caller since the import undo became per-id (`_undo_imported_categories`).
+# Kept as an unplug, not deleted: a byte-level restore is the right tool if a future
+# caller needs to put a whole file back, and this one is already proven.
+# def _restore_categories(original_text: str | None) -> None:
+#     """Best-effort restore of the categories store to its prior bytes (or absence)."""
+#     try:
+#         if original_text is None:
+#             _unlink_quietly(_categories_path())
+#         else:
+#             _atomic_write_text(_categories_path(), original_text)
+#     except OSError as exc:
+#         logger.warning("chroma restore categories failed: %s", exc)
 
 
 def _restore_index(original_text: str | None) -> None:
@@ -3686,7 +3741,13 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
                 else:
                     status, resolved = "collides", _free_slug(skin["name"], skins_dir, index)
             entries.append({"name": skin["name"], "status": status, "resolved": resolved})
-        known_cats = set(BUILTIN_CATEGORY_IDS) | _known_category_ids(_read_categories())
+        # The strict read, exactly as confirm does: a lenient read here previewed every
+        # bundled category as "new" and then the real import answered 500.
+        try:
+            preview_categories = _read_categories_for_update()
+        except IndexUnreadableError as exc:
+            raise _category_error(exc) from exc
+        known_cats = set(BUILTIN_CATEGORY_IDS) | _known_category_ids(preview_categories)
         cat_plan = [
             {
                 "id": cat["id"],
@@ -3695,7 +3756,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
             }
             for cat in bundle_cats
         ]
-        title_conflicts = _category_title_conflicts(bundle_cats, _read_categories())
+        title_conflicts = _category_title_conflicts(bundle_cats, preview_categories)
         return {
             "ok": True,
             "dryRun": True,
@@ -3725,8 +3786,6 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
         created: list[Path] = []
         imported: list[str] = []
         skipped: list[str] = []
-        cats_path = _categories_path()
-        original_categories = cats_path.read_text(encoding="utf-8") if cats_path.is_file() else None
         category_changes: list[str] = []
         category_conflicts: list[dict[str, str]] = []
         try:
@@ -3818,13 +3877,13 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
             for path in created:
                 _unlink_quietly(path)
             _restore_index(original_index)
-            _restore_categories(original_categories)
+            _undo_imported_categories(category_changes)
             raise
         except OSError as exc:
             for path in created:
                 _unlink_quietly(path)
             _restore_index(original_index)
-            _restore_categories(original_categories)
+            _undo_imported_categories(category_changes)
             raise HTTPException(
                 500,
                 _safe_error(

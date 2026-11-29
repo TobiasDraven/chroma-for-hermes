@@ -2235,6 +2235,146 @@ class CategoryImportTests(PackTestCase):
         self.assertEqual(ctx.exception.status_code, 400)
 
 
+class ImportRollbackAndStoreRepairTests(PackTestCase):
+    _bundle_with_cats = CategoryImportTests._bundle_with_cats
+    """Stage 3 review round — five defects a hostile verifier reproduced.
+
+    Each test here failed against `a5883a0` and passes against the repair. They
+    are kept together because they share one shape: the store is the user's data,
+    and a route that answers 200 must not lose a row it did not create.
+    """
+
+    def _write_raw_store(self, records):
+        """Write the categories file by hand, the way a legacy or repaired store looks."""
+        import json as _json
+
+        path = self.api._categories_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_json.dumps({"categories": records}, indent=2) + "\n", encoding="utf-8")
+
+    def test_a_failed_import_keeps_a_category_created_while_it_ran(self):
+        """F1, HIGH. The rollback used to restore a byte snapshot taken before the
+        import, so a category created during it — whose own create answered 200 —
+        was erased. Undo now names the ids it created and touches nothing else."""
+        from fastapi import HTTPException
+
+        self._import("existing")
+        real = self.api._import_bundle_categories
+
+        def create_a_row_then_continue(bundle_cats, changes, conflicts):
+            real(bundle_cats, changes, conflicts)
+            # A second request creating its own category while this import holds the lock.
+            self.api.create_category(self.api.CategoryCreateRequest(title="Mine"))
+
+        self.api._import_bundle_categories = create_a_row_then_continue
+        bundle = self._bundle_with_cats(
+            [{"id": "noir", "title": "Noir"}],
+            skins=[self._entry("existing", background="#010203")],
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        ids = [c["id"] for c in self.api.list_categories()["categories"]]
+        self.assertIn("mine", ids, "a create that answered 200 was erased by another request's rollback")
+        self.assertNotIn("noir", ids, "the import must still undo the category IT created")
+
+    def test_an_import_that_did_not_create_the_store_leaves_the_store_alone(self):
+        """F1, second trigger: with no store at import start the rollback unlinked the
+        whole file, including rows another writer had just added."""
+        from fastapi import HTTPException
+
+        self._import("existing")
+        real = self.api._import_bundle_categories
+
+        def create_a_row_then_continue(bundle_cats, changes, conflicts):
+            real(bundle_cats, changes, conflicts)
+            self.api.create_category(self.api.CategoryCreateRequest(title="Late"))
+
+        self.api._import_bundle_categories = create_a_row_then_continue
+        bundle = self._bundle_with_cats([], skins=[self._entry("existing", background="#010203")])
+        with self.assertRaises(HTTPException) as ctx:
+            self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertTrue(
+            self.api._categories_path().is_file(),
+            "the categories file was unlinked although the import did not create it",
+        )
+        self.assertEqual([c["id"] for c in self.api.list_categories()["categories"]], ["late"])
+
+    def test_an_order_rewrite_keeps_a_record_that_shares_an_id(self):
+        """F2. Two records under one id is a broken store, but a reorder answered
+        200 and silently dropped one of them. Both records survive now."""
+        self._write_raw_store(
+            [
+                {"id": "dup", "title": "First", "order": 12},
+                {"id": "dup", "title": "Second", "order": 13},
+                {"id": "solo", "title": "Solo", "order": 14},
+            ]
+        )
+        result = self.api.reorder_categories(self.api.CategoryOrderRequest(ids=["solo", "dup"]))
+        self.assertTrue(result["ok"])
+        records = self.api._read_categories()
+        self.assertEqual(len(records), 3, "a record vanished on a 200")
+        self.assertEqual(sorted(r["title"] for r in records), ["First", "Second", "Solo"])
+        self.assertEqual(len({r["order"] for r in records}), 3, "orders must stay unique")
+
+    def test_an_id_less_record_does_not_500_every_import(self):
+        """F3. A record with no id stringified to 'None' and KeyError'd the order
+        owner, so every import of a bundle with categories answered a bare 500."""
+        self._write_raw_store([{"title": "Orphan", "order": 12}])
+        bundle = self._bundle_with_cats([{"id": "noir", "title": "Noir"}])
+        result = self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertTrue(result["ok"])
+        import json as _json
+
+        on_disk = _json.loads(self.api._categories_path().read_text(encoding="utf-8"))["categories"]
+        self.assertEqual([c.get("id") for c in on_disk if c.get("id")], ["noir"])
+        self.assertEqual(
+            [c.get("title") for c in on_disk if not c.get("id")],
+            ["Orphan"],
+            "an id-less record was deleted by an import that had no business touching it",
+        )
+
+    def test_reorder_reaches_a_stored_id_that_slugify_would_rewrite(self):
+        """F4. `my_cat` is reachable by rename and delete (exact-first) but reorder
+        slugified the list first and refused it: `unknown ... my-cat`."""
+        self._write_raw_store([{"id": "my_cat", "title": "Mine", "order": 12}])
+        result = self.api.reorder_categories(self.api.CategoryOrderRequest(ids=["my_cat"]))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["ids"], ["my_cat"])
+        self.assertEqual(self.api._read_categories()[0]["order"], 12)
+
+    def test_a_dry_run_refuses_an_unreadable_store_instead_of_promising_a_plan(self):
+        """F5. The dry run read the store leniently, so it previewed every bundled
+        category as 'new' and the confirm then answered 500 for the same bundle."""
+        self.api._categories_path().parent.mkdir(parents=True, exist_ok=True)
+        self.api._categories_path().write_text("{not json", encoding="utf-8")
+        bundle = self._bundle_with_cats([{"id": "noir", "title": "Noir"}])
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as dry:
+            self.api.import_pack(self.api.PackImportRequest(**bundle, dryRun=True))
+        with self.assertRaises(HTTPException) as real:
+            self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertEqual(dry.exception.status_code, real.exception.status_code)
+        self.assertGreaterEqual(dry.exception.status_code, 500)
+
+    def test_an_nfd_title_is_not_a_permanent_import_conflict(self):
+        """F5. A title typed on macOS arrives NFD. Exact string compare reported a
+        conflict on every import, and no rename could clear it."""
+        import unicodedata
+
+        nfd = unicodedata.normalize("NFD", "Café")
+        nfc = unicodedata.normalize("NFC", "Café")
+        self.assertNotEqual(nfd, nfc)
+        self._write_raw_store([{"id": "cafe", "title": nfd, "order": 12}])
+        bundle = self._bundle_with_cats([{"id": "cafe", "title": nfc}])
+        result = self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertEqual(result["category_conflicts"], [], "the same title in NFD must not conflict")
+        self.assertEqual(self.api._read_categories()[0]["title"], nfd, "the stored title is untouchable")
+
+
 class SchemaCategoryTests(EditorTestCase):
     """E4 — /schema publishes the built-in category ids and the typography keys."""
 
