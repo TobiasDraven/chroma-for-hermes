@@ -3,9 +3,9 @@
 Status: **PR #149767 opened 2026-11-06 at pin `494770b`, where both gates read
 `action_required`** (GitHub holds workflows on a first-time contributor's PR
 until a maintainer approves the run). That pin is historical: the submission
-now targets **2.10.2** at `c4c23825b3b85ec1466c9ebaa22f73ee1b43bc86` (tag
-`v2.10.2`), after the provider-only rewrite in 2.10.0 and the orphan/duplicate
-fixes in 2.10.1. Re-pin at submission time — the catalog SHA must describe the
+now targets **2.11.0** at `ad208078c29033fd738a09ad29a0cf4b30bc7d83` (tag
+`v2.11.0`), after the provider-only rewrite in 2.10.0, the orphan/duplicate
+fixes in 2.10.1, and the category-lifecycle and review-campaign fixes in 2.11.0. Re-pin at submission time — the catalog SHA must describe the
 tree the reviewer will fetch. `docs/catalog/chroma.yaml`, including its image
 URLs, is pinned to that 2.10.2 commit; the draft below mirrors it. This file
 records what the catalog asks for and where we stand; it is not a substitute for
@@ -36,7 +36,7 @@ The entry, mirrored from `docs/catalog/chroma.yaml` at the pin:
 name: chroma
 repo: https://github.com/TobiasDraven/chroma-for-hermes
 subdir: chroma
-sha: c4c23825b3b85ec1466c9ebaa22f73ee1b43bc86
+sha: ad208078c29033fd738a09ad29a0cf4b30bc7d83
 title: Chroma
 description: >-
   Browse, import and manage 94 Hermes skins from a Desktop pane: filter by pack,
@@ -73,10 +73,10 @@ category: desktop
 requires_hermes: ">=0.22.2"
 docs_url: https://github.com/TobiasDraven/chroma-for-hermes#readme
 version: "2.10.2"
-image: https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/c4c23825b3b85ec1466c9ebaa22f73ee1b43bc86/docs/catalog-banner.png
+image: https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/ad208078c29033fd738a09ad29a0cf4b30bc7d83/docs/catalog-banner.png
 screenshots:
-  - https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/c4c23825b3b85ec1466c9ebaa22f73ee1b43bc86/docs/screenshots/picker.png
-  - https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/c4c23825b3b85ec1466c9ebaa22f73ee1b43bc86/docs/hermes-chroma.png
+  - https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/ad208078c29033fd738a09ad29a0cf4b30bc7d83/docs/screenshots/picker.png
+  - https://raw.githubusercontent.com/TobiasDraven/chroma-for-hermes/ad208078c29033fd738a09ad29a0cf4b30bc7d83/docs/hermes-chroma.png
 readme: true
 platforms: []
 capabilities:
