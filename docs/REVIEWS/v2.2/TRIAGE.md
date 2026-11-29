@@ -270,3 +270,36 @@ own check failed after the work had landed. The lesson is in the skills: `OC_EXP
 takes a path that must exist, never a word. Every claim in this section was
 re-verified by me after the wrapper's failure, and none of the work was taken on the
 lane's report.
+
+## Stage 4 — the desktop walk, 2026-11-29 — PASSED
+
+The one exit criterion no harness can satisfy: the pane driven by a human on the Captain's
+own machine (G15 over Tailscale). Nine steps, all nine confirmed working.
+
+| # | Step | Verdict |
+|---|---|---|
+| 1 | Force reinstall onto the live install | **2.11.2 on disk**, not the UI's claim |
+| 2 | Skins render under the correct categories; no uncategorised dump in All | pass |
+| 3 | A card is ONE tab stop; arrows rove its actions and wrap; mouse unaffected | pass |
+| 4 | Escape inside a card returns focus to the card, closes nothing | pass |
+| 5 | Editor opens with focus inside; Tab wraps both ways; Tab never escapes the sheet | pass |
+| 6 | Escape closes the editor and focus returns to the gear that opened it | pass |
+| 7 | Escape inside "Save as new" cancels only that prompt, draft survives | pass |
+| 8 | An edit survives a pane close and reopen | pass |
+| 9 | A 200-character label is refused by name; category create/rename/delete behave | pass |
+
+**Verified from the disk, not from the report:** `plugins/chroma/plugin.yaml` says
+`version: 2.11.2`, `dashboard/manifest.json` says `2.11.2`, the tree was written at 21:31, and
+the repo's `VERSION` is `2.11.2`. Step 1's earlier failure — "Access Denied" on force
+reinstall — was a second Hermes desktop window holding the plugin directory and the update
+lock; with one window it replaced cleanly. Worth knowing: the installer reports a held file as
+an access denial, not as "in use".
+
+Step 3's arrangement is the C9 contract: `focusableIn` is the single list the Tab trap, the
+roving sets and the "focus the first control" step all read, so they cannot disagree about
+what is reachable. Step 7 is the bubble-phase trap — a capture-phase listener closed the whole
+editor before the fork field could cancel only its own prompt.
+
+**Still unproven, and it is the only path left:** that the catalog's `#chroma` subdirectory
+URL form resolves. Nothing reaches a user until a re-pin, and the re-pin is deferred until
+V2.4 is battle-tested (Captain, 2026-11-29).
