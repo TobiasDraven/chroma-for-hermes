@@ -6123,6 +6123,10 @@ function ThemePicker() {
       const theme = (importMode === 'url')
         ? await fetchTweakcnTheme(ref)
         : await parseImportedTheme(ref)
+      // The preset fetch and the backend import can both outlive this pane.
+      // ownedAlive is the ref the mount effect re-arms and its cleanup clears,
+      // so it is the same liveness signal every other post-await write uses.
+      if (!ownedAlive.current) return
       if (CORE_DESKTOP_THEMES && CORE_DESKTOP_THEMES.has(theme.name)) throw new Error('refusing to shadow a built-in theme')
       persistTheme(theme)
       const scene = {
@@ -6158,16 +6162,19 @@ function ThemePicker() {
       } catch (e) {
         mintError = e
       }
+      if (!ownedAlive.current) return
       haptic('tap')
       // An import is still an apply, so it obeys the scope too.
       if (readApplyScope(profile) === APPLY_SCOPE_EVERYWHERE) {
         try { await host.request('config.set', { key: 'skin', value: theme.name }) } catch (e) { }
       }
+      if (!ownedAlive.current) return
       try { applyScene(scene, scene.modeSupport === 'dynamic' ? mode : scene.modeSupport, () => {}, desktopTheme) } catch (e) { }
       setImportedTick(n => n + 1)
       setImportRef('')
       host.notify(importOutcomeNotice(theme.label || theme.name, minted, mintError))
     } catch (e) {
+      if (!ownedAlive.current) return
       host.notify({ kind: 'error', message: 'Import failed: ' + (e && e.message ? e.message : e) })
     } finally {
       setBusy(false)
@@ -6496,14 +6503,17 @@ function ThemePicker() {
   // --- packs (E3) ------------------------------------------------------------
   const exportPackFromFilter = async () => {
     if (packBusy) return
-    // A pack must hold what the user can see, not what the search matched.
-    const body = packExportBody(packName || slug(q) || 'chroma-pack', visibleSkins.map(s => s.name), '')
+    // A pack must hold what the user can see AND what the backend can look up.
+    // POST /packs/export calls _owned_record for every member, so a catalogue
+    // name (the default filter's whole contents) would 404 on the first one.
+    const members = visibleSkins.map(s => s.name).filter(name => !!(owned && owned[name]))
+    const body = packExportBody(packName || slug(q) || 'chroma-pack', members, '')
     if (!isSlug(body.name)) {
       host.notify({ kind: 'error', message: 'Pack name "' + body.name + '" is not a slug — lowercase letters, digits and dashes' })
       return
     }
     if (!body.members.length) {
-      host.notify({ kind: 'error', message: 'No skins to pack — the current filter is empty' })
+      host.notify({ kind: 'error', message: 'No owned skins in the current filter to pack' })
       return
     }
     setPackBusy(true)
@@ -6796,6 +6806,10 @@ function ThemePicker() {
     packTotals[id] = (packTotals[id] || 0) + 1
   }
   const hiddenByPacks = Math.max(0, filtered.length - visibleSkins.length)
+  // GET /export walks the provenance index, not the skins directory. An
+  // unindexed row is a card the pane can draw but the backend cannot export, so
+  // the button counts indexed rows only — never the catalogue or the orphans.
+  const indexedOwnedCount = Object.values(owned || {}).filter(row => row && !row.unindexed).length
   const togglePack = (pack) => {
     setEnabledPacks(prev => togglePackChoice(prev, pack))
   }
@@ -6830,7 +6844,7 @@ function ThemePicker() {
             type: 'button',
             disabled: packBusy,
             onClick: exportPackFromFilter,
-            title: 'Save the skins matching the current filter as a pack bundle',
+            title: 'Save the owned skins in the current filter as a pack bundle',
             className: MANAGE_BUTTON_CLASS,
             children: packBusy ? 'Working…' : 'Save filter as pack'
           }),
@@ -6949,8 +6963,8 @@ function ThemePicker() {
                   jsx('button', {
                     type: 'button',
                     onClick: exportAllSkins,
-                    disabled: exporting || Object.keys(owned).length === 0,
-                    title: 'Save every skin Chroma owns as one hand-editable bundle',
+                    disabled: exporting || indexedOwnedCount === 0,
+                    title: 'Save the ' + indexedOwnedCount + ' indexed skin(s) Chroma owns as one hand-editable bundle',
                     className: 'rounded border border-(--ui-stroke-secondary) px-1.5 py-0.5 text-[0.625rem] disabled:opacity-50',
                     children: exporting ? 'Exporting…' : 'Export all'
                   }),
