@@ -170,24 +170,28 @@ def test_slugify_deterministic_fresh_interpreter(api, fails, tmp_path):
     payload.write_text(repr([value for _, value in CASES]), encoding="utf-8")
     script = (
         "import ast, importlib.util, json, sys\n"
+        "from pathlib import Path\n"
         "spec = importlib.util.spec_from_file_location('chroma_prop_child', sys.argv[1])\n"
         "m = importlib.util.module_from_spec(spec)\n"
         "sys.modules[spec.name] = m\n"
         "spec.loader.exec_module(m)\n"
-        "values = ast.literal_eval(sys.stdin.read())\n"
+        # The encoding is explicit on both ends. Reading STDIN as text would use
+        # the console codec: on a Windows runner that is cp1252, and the payload
+        # arrives mangled with a UnicodeEncodeError at compile time (it did).
+        "values = ast.literal_eval(Path(sys.argv[2]).read_text(encoding='utf-8'))\n"
         "print(json.dumps([m._slugify(v) for v in values]))\n"
     )
     env = {key: val for key, val in os.environ.items() if key != "PYTHONPATH"}
     env["HERMES_HOME"] = str(tmp_path / "child-home")
-    with payload.open("r", encoding="utf-8") as handle:
-        child = subprocess.run(
-            [sys.executable, "-c", script, str(API_PATH)],
-            capture_output=True,
-            text=True,
-            env=env,
-            stdin=handle,
-            timeout=60,
-        )
+    env["PYTHONIOENCODING"] = "utf-8"  # the child's stdout must not depend on the OS locale
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(API_PATH), str(payload)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=60,
+    )
     assert child.returncode == 0, f"fresh interpreter failed: {child.stderr}"
     produced = parse_json(child.stdout.strip().splitlines()[-1], "the child's stdout")
     assert len(produced) == TOTAL_CASES
