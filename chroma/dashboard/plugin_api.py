@@ -68,18 +68,22 @@ acquire_file_lock = _store.acquire_file_lock
 atomic_write_text = _store.atomic_write_text
 allocate_name = _store.allocate_name
 check_name_length = _store.check_name_length
+dump_skin_yaml = _store.dump_skin_yaml
 guard_name = _store.guard_name
 index_lock = _store.index_lock
 index_path = _store.index_path
 is_unsafe_name = _store.is_unsafe_name
+mint_owned_pair = _store.mint_owned_pair
 quarantine_index = _store.quarantine_index
 read_index = _store.read_index
 read_index_for_update = _store.read_index_for_update
+refuse_control_characters = _store.refuse_control_characters
 refuse_derived_name = _store.refuse_derived_name
 refuse_reserved_prefix = _store.refuse_reserved_prefix
 release_file_lock = _store.release_file_lock
 slugify = _store.slugify
 write_index = _store.write_index
+yaml_scalar = _store.yaml_scalar
 
 HERMES_HOME: Path | None = None
 """An explicit override for <hermes home>.
@@ -120,59 +124,38 @@ def _home() -> Path:
 def _refuse_control_characters(text: str, field: str) -> None:
     """Refuse a control character in a string that becomes skin file content.
 
-    A control character has no legitimate use in a skin label or description,
-    and some of them are FATAL to the file: inside a single-quoted scalar a
-    newline is legal YAML but FOLDS into the value, so a label can inject lines
-    of its own (including a `---` document marker), and a NUL makes the Hermes
-    engine's parser reject the file outright — the skin then vanishes from the
-    CLI while the import reports success.
-
-    The policy is REFUSE, not sanitise: a label is human text, so a control
-    character in one is a mistake or an attack, never intent — and silently
-    rewriting a user's label would hide the very thing the user needs to see.
-    A refusal cannot lose real intent; a sanitiser can."""
-    for ch in text:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F:
-            raise HTTPException(
-                400,
-                f"the {field} may not contain the control character U+{code:04X}; "
-                f"a skin label is single-line text",
-            )
-        # `str.splitlines()` breaks on U+0085, U+2028 and U+2029 as well as CR/LF,
-        # and `_read_skin_file` splits on it. A character the READER treats as a
-        # line break can never be written into a single-line scalar: it was written
-        # raw and read back as a fragment ("Inter\u2028Sans" became "'Inter").
-        if ch.splitlines() != [ch]:
-            raise HTTPException(
-                400,
-                f"the {field} may not contain the line separator U+{code:04X}; "
-                f"a skin label is single-line text",
-            )
+    The rule and its reasoning live in `chroma_store.refuse_control_characters`
+    now (P2), because the agent half writes the same files. The name stays here
+    because the pack preview calls it BY THIS NAME, and the store refuses with
+    `StoreRefused` — `_http_refusals` re-attaches this route's own 400 with the
+    same words, which is what the pane's error message carries.
+    """
+    with _http_refusals():
+        refuse_control_characters(text, field)
 
 
 def _yaml_scalar(value: Any, field: str = "value") -> str:
-    """Emit one YAML scalar. Only plain strings reach here (hex colours, names,
-    descriptions), so single-quoting with doubled quotes is sufficient.
+    """Emit one YAML scalar; the store's writer, refused as an `HTTPException`.
 
-    A control character is refused rather than escaped: see
-    `_refuse_control_characters` for why a refusal is the honest answer."""
-    text = str(value)
-    _refuse_control_characters(text, field)
-    return "'" + text.replace("'", "''") + "'"
+    Only plain strings reach here (hex colours, names, descriptions), so
+    single-quoting with doubled quotes is sufficient. Kept as a name because it
+    is the seam `_dump_skin_yaml` was built from and tests address the writer
+    through this module.
+    """
+    with _http_refusals():
+        return yaml_scalar(value, field)
 
 
 def _dump_skin_yaml(data: dict[str, Any]) -> str:
-    """Serialise the known skin shape: top-level scalars plus string->string maps."""
-    lines: list[str] = []
-    for key, value in data.items():
-        if isinstance(value, dict):
-            lines.append(f"{key}:")
-            for inner_key, inner_value in value.items():
-                lines.append(f"  {inner_key}: {_yaml_scalar(inner_value, inner_key)}")
-        else:
-            lines.append(f"{key}: {_yaml_scalar(value, key)}")
-    return "\n".join(lines) + "\n"
+    """Serialise the known skin shape: top-level scalars plus string->string maps.
+
+    The body moved to `chroma_store.dump_skin_yaml` (P2) so the agent half writes
+    the byte-identical file; this wrapper keeps the name the routes and tests
+    call and turns the store's refusal back into the `HTTPException(400)` a label
+    with a control character has always raised here.
+    """
+    with _http_refusals():
+        return dump_skin_yaml(data)
 
 
 # `_atomic_write_text` is the store's `atomic_write_text`. An assignment alias,
@@ -3136,34 +3119,27 @@ def _mint_owned_pair(
 ) -> None:
     """Write the per-mode gateway transports for an owned skin.
 
-    Each transport is a single-mode skin (`colors` = that mode's palette) so the
-    Desktop's converter, which reads only `colors`, paints the right palette in
-    every mode. Only modes actually present are minted; an empty palette deletes
-    any stale transport instead of leaving an orphan.
+    The body moved to `chroma_store.mint_owned_pair` (P2) so the agent half mints
+    the same pair as the routes, and the name stays because the call sites and
+    the tests address it by module attribute. The WRITER is passed through from
+    this module's ``_atomic_write_text``: rebinding that global is how the
+    dashboard's rollback tests inject a failing transport, so the seam has to
+    stay visible from here rather than being resolved inside the store.
 
-    ``created`` is the caller's rollback journal: each file this call writes is
+    ``created`` is the caller's rollback journal, unchanged: each file is
     appended as it lands, so a failure on the SECOND transport can still remove
-    the FIRST one. Without it the caller can only guess which files are its own.
+    the FIRST one.
     """
-    skins_dir = _skins_dir()
-    pairs = (("light", light), ("dark", dark))
-    for mode, palette in pairs:
-        target = skins_dir / f"{name}-{mode}.yaml"
-        if palette:
-            data = {"name": f"{name}-{mode}", "description": label or name, "colors": palette}
-            try:
-                _atomic_write_text(target, _dump_skin_yaml(data))
-            except OSError as exc:
-                # Name the file that actually failed: a three-file mint reports
-                # which transport was refused, not just the main skin's name.
-                raise OSError(f"could not write {target.name}: {exc}") from exc
-            if created is not None:
-                created.append(target)
-        else:
-            try:
-                target.unlink()
-            except FileNotFoundError:
-                pass
+    with _http_refusals():
+        mint_owned_pair(
+            _skins_dir(),
+            name,
+            light,
+            dark,
+            label,
+            created=created,
+            write=_atomic_write_text,
+        )
 
 
 _ENSURE_OWNED_PAIRS_RAN = False
