@@ -1,6 +1,7 @@
 # Plan — V2.3: ask Hermes for a theme, and Hermes builds it
 
-**Status:** planned, not started. **Depends on:** V2.2 exit (a hardened base).
+**Status:** **READY — V2.2 exit met 2026-11-29** (`v2.11.2`, the hardened base this plan
+depended on). Planned, not started; **P0 Seams is the first step.**
 **Next release carrying this work:** `2.12.0` (label "V2.3").
 **Revised 2026-11-28** after a feasibility audit against the live host and code, then a
 second pass against the host delta and the official plugin docs. Every finding is folded
@@ -233,6 +234,28 @@ Rules: body text ≥ 7:1, secondary ≥ 4.5:1, accent ≥ 3:1 on the background 
 secondary surface; a mid-tone background moves in lightness with hue kept, and the move is
 reported; light and dark are derived independently.
 
+## 10a. Entry state — measured 2026-11-29, at `9090ccf`
+
+What V2.3 inherits, so the first phase starts from facts and not from memory:
+
+| Fact | Value |
+|---|---|
+| Base | `v2.11.2` @ `9090ccf`, CI green on all seven jobs |
+| Python suite | 356 passed, 4 skipped, 3 xfailed, 18 subtests |
+| Node suite | 345 pass, 0 fail |
+| Package contract | holds at 2.11.2 (94 skins, 15 package files) |
+| Rigour pin | 21 findings, all in the pin, PASS (measured at 6.4.4 with `.rigour/` removed) |
+| Live install | `plugins/chroma` at 2.11.2, written 2026-11-29 21:31, walked 9/9 by the Captain |
+| `chroma/chroma_store.py` | **absent** — P0 creates it |
+| `chroma/palette.py` | **absent** — P1 creates it |
+| `provides_tools` in `chroma/plugin.yaml` | present but **empty** (`[]`) — P0 fills it |
+| `chroma/skills/` | **absent** — P0 creates it |
+
+Two consequences worth stating before any code is written. First, P0 must not import
+`plugin_api` to reach the store — that breaks the admission probe (§3). Second, `2.11.2` added
+`MAX_TITLE_CHARS`/`MAX_DESCRIPTION_CHARS` refusals at nine boundaries, so any tool that writes
+a skin must answer to those same limits rather than invent its own.
+
 ## 11. Phases and acceptance
 
 | Phase | Work | Acceptance |
@@ -314,7 +337,8 @@ prose requirement. Separate PR from any code change.
 
 1. In-place editing is allowed; safety comes from §7 (revert to the original).
 2. The agent suggests a category and may create one on acceptance (§8).
-3. Version labels: V2.2 = 2.11.0, V2.3 = 2.12.0; `v2.10.2` tags the merged commit.
+3. Version labels: V2.2 shipped `2.11.0`, `2.11.1` and `2.11.2` (the last is the base this
+   plan builds on); V2.3 = `2.12.0`; `v2.10.2` tags the merged commit.
 
 ## 16. Deferred to V2.4
 

@@ -1,6 +1,16 @@
 # Campaign — V2.2: comprehensive code review and bug-fix pass
 
-**Status:** Stage 3 landed; exit criteria being closed for the `v2.11.0` tag. **Baseline:** `v2.10.2` (`c4c2382`), in the catalog at
+**Status: CLOSED — 2026-11-29, at `v2.11.2` (`9090ccf`).** Exit criteria 1-5 are met and
+evidenced: every CRITICAL and HIGH fixed with a test or accepted with a written reason, the
+battery green from a clean checkout (356 pytest / 345 node, contract 2.11.2, regenerate
+byte-identical), no gate that cannot run, `plugins validate` plus CI green on all seven jobs
+with the rigour pin reconciling 21/21, and Stage 3 acceptance holding. The one criterion no
+harness can satisfy — the desktop walk — was walked by the Captain on the G15 on the same day:
+nine of nine (`docs/REVIEWS/v2.2/TRIAGE.md`, "Stage 4").
+**Criterion 6 is split.** Tag and push are done. The catalog re-pin is **deferred by the
+Captain's order until V2.4 is fully complete and battle-tested**, so no user receives this
+release before then — and the `#chroma` subdirectory URL form stays the one unproven path
+until that PR exists. **Baseline:** `v2.10.2` (`c4c2382`), in the catalog at
 `8c1218683f`/`47d4739923`, re-pinned to 2.10.2 at `3a3fabfeaa`, shipped in canary `v0.23.4`.
 *(Corrected 2026-11-28: an earlier draft named `f84f893` as the catalog merge. That commit is
 "chore: map contributor email for TobiasDraven" — nothing to do with us.)*
