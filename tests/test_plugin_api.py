@@ -351,6 +351,34 @@ class RenameTests(BackendTestCase):
         # the old name on the card while the skin file disagreed with it.
         self.assertEqual(index["new-name"]["label"], "TweakCN new-name")
 
+    def test_a_stale_owned_index_record_is_not_a_free_name(self):
+        """R3-4 — a record whose file vanished is a crash artefact with provenance.
+        Reusing the name overwrote that provenance without a word."""
+        from fastapi import HTTPException
+
+        self._import("alpha")
+        index = self.api._read_index()
+        index["ghost"] = {"source": "chroma", "label": "KEEP-THIS-LABEL", "category": ""}
+        self.api._write_index(index)
+
+        for attempt in (
+            lambda: self.api.rename_skin(
+                self.api.RenameRequest(source="alpha", target="ghost")
+            ),
+            lambda: self.api.import_skin(
+                self.api.ImportRequest(name="ghost", theme={"colors": {"background": "#123456"}})
+            ),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                attempt()
+            self.assertEqual(ctx.exception.status_code, 409, str(ctx.exception.detail))
+            detail = str(ctx.exception.detail).lower()
+            self.assertIn("ghost", detail)
+            self.assertIn("stale", detail)
+            self.assertIn("restore", detail)
+        self.assertEqual(self.api._read_index()["ghost"]["label"], "KEEP-THIS-LABEL")
+        self.assertTrue((Path(self.home) / "skins" / "alpha.yaml").is_file())
+
     def test_reports_whether_the_renamed_skin_was_active(self):
         self._import("live")
         active = self.api.rename_skin(
@@ -556,6 +584,29 @@ class RequestSizeTests(BackendTestCase):
         self.assertTrue(result["ok"])
 
 
+    def test_a_non_object_colour_bucket_is_a_400_not_a_500(self):
+        """R1-F1/F6 — a list, string or number in a colour bucket used to reach
+        `.get()` and crash, or be silently replaced by a default palette."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(self.api.router)
+        client = TestClient(app, raise_server_exceptions=False)
+        for field, value in (
+            ("colors", [1]),
+            ("colors", "#101010"),
+            ("colors", []),
+            ("darkColors", [1]),
+            ("lightColors", "not-a-map"),
+        ):
+            response = client.post(
+                "/import", json={"name": "bucket", "theme": {field: value}}
+            )
+            self.assertEqual(response.status_code, 400, (field, value, response.text))
+            self.assertIn(field, response.json()["detail"])
+
+
 class ReservedNameTests(BackendTestCase):
     """B5 — Windows device names are legal slugs but are not files."""
 
@@ -585,6 +636,63 @@ class ReservedNameTests(BackendTestCase):
             self.api.rename_skin(self.api.RenameRequest(source="con", target="safe"))
         with self.assertRaises(HTTPException):
             self.api.rename_skin(self.api.RenameRequest(source="safe", target="nul"))
+
+
+class DerivedTransportNameTests(BackendTestCase):
+    """R3-1 — `<skin>-light` / `<skin>-dark` are derived transports, not skins.
+
+    A first-class skin may not take one of those names: the mint path writes the
+    same file as the owner's transport, so the newer skin silently rewrites it and
+    deleting the owner trashes it. The refusal belongs on the CREATE paths; a name
+    that already exists must still be readable and manageable.
+    """
+
+    def _import(self, name, colour="#202020"):
+        self.api.import_skin(
+            self.api.ImportRequest(
+                name=name,
+                theme={"colors": {"background": colour, "foreground": "#eeeeee"}},
+                description=f"TweakCN {name}",
+            )
+        )
+
+    def test_a_derived_transport_name_is_refused_on_every_create_path(self):
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+
+        # The report's sequence starts with a SKIN named `foo-light`; on HEAD
+        # that import is accepted and a later `foo` overwrites its bytes as a
+        # derived transport. The namespace must be refused at creation instead.
+        with self.assertRaises(HTTPException) as ctx:
+            self._import("foo-light", "#abcdef")
+        self.assertEqual(ctx.exception.status_code, 400, str(ctx.exception.detail))
+        self.assertIn("transport", str(ctx.exception.detail).lower())
+        self.assertFalse((Path(self.home) / "skins" / "foo-light.yaml").exists())
+
+        self._import("foo", "#202020")
+        owned = Path(self.home) / "skins" / "foo-light.yaml"
+        before = owned.read_bytes()
+        for create in (
+            lambda: self.api.duplicate_skin(
+                self.api.DuplicateRequest(to="foo-light", light={"background": "#abcdef"})
+            ),
+            lambda: self.api.rename_skin(
+                self.api.RenameRequest(source="foo", target="foo-light")
+            ),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                create()
+            self.assertEqual(ctx.exception.status_code, 400, str(ctx.exception.detail))
+            self.assertIn("transport", str(ctx.exception.detail).lower())
+        self.assertEqual(owned.read_bytes(), before, "the owner's transport is unchanged")
+
+        # A name ending in `-light` is not itself illegal: a built-in such as
+        # solarized-light must still reach its normal route, not a new 400.
+        app = FastAPI()
+        app.include_router(self.api.router)
+        response = TestClient(app, raise_server_exceptions=False).get("/skins/solarized-light")
+        self.assertNotEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.status_code, 409, "the built-in override hint is unchanged")
 
 
 class ConcurrencyTests(BackendTestCase):
@@ -770,7 +878,10 @@ class FailurePathTests(BackendTestCase):
         detail = str(ctx.exception.detail).lower()
         self.assertIn("provenance index", detail)
         self.assertIn("rolled back", detail)
-        self.assertIn("no space left on device", detail)
+        self.assertIn("retry", detail)
+        self.assertNotIn(
+            "no space left on device", detail, "raw OSError text stays in the log"
+        )
 
     def test_a_failed_delete_index_write_is_an_actionable_500_not_a_traceback(self):
         from fastapi import HTTPException
@@ -1241,6 +1352,19 @@ class DuplicateTests(EditorTestCase):
         self.assertTrue(Path(result["path"]).is_file())
         self.assertIn("taken-3", self.api._read_index())
 
+    def test_a_collision_on_a_64_char_base_still_yields_an_addressable_name(self):
+        """R3-2 — the `-2` suffix is appended after the cap today, so the writer
+        accepts a name that every name-addressed route then refuses."""
+        from fastapi import HTTPException
+
+        base = "a" * self.api.MAX_SKIN_NAME_CHARS
+        self._import(base)
+        result = self._dup(to=base, light={"background": "#000000"})
+        granted = result["name"]
+        self.assertLessEqual(len(granted), self.api.MAX_SKIN_NAME_CHARS, granted)
+        self.assertNotEqual(granted, base)
+        self.assertEqual(self.api.get_skin(granted)["name"], granted)
+
     def test_grants_a_free_name_when_only_a_file_blocks_it(self):
         """A collision with an UNINDEXED file is granted too: the picker lists
         that file as an orphan, so the user can see what is in the way."""
@@ -1421,6 +1545,33 @@ class PackImportTests(PackTestCase):
         result = self.api.import_pack(self.api.PackImportRequest(**bundle, dryRun=True))
         self.assertEqual(result["skins"][0]["status"], "collides")
         self.assertEqual(result["skins"][0]["resolved"], "existing-2")
+
+    def test_preview_resolved_names_are_addressable_and_respect_the_index(self):
+        """R3-3 — a 64-char member's `-2` proposal was 66 chars: confirm's own
+        validator refused it. A stale owned index key also looked like `new`."""
+        from fastapi import HTTPException
+
+        long_name = "c" * self.api.MAX_SKIN_NAME_CHARS
+        self._import(long_name)
+        preview = self.api.import_pack(
+            self.api.PackImportRequest(
+                **self._bundle(skins=[self._entry(long_name, background="#010203")]), dryRun=True
+            )
+        )
+        resolved = preview["skins"][0]["resolved"]
+        self.assertEqual(len(resolved), self.api.MAX_SKIN_NAME_CHARS, resolved)
+        self.assertEqual(self.api._guard_name(resolved, field="resolved name"), resolved)
+
+        index = self.api._read_index()
+        index["stale"] = {"source": "chroma", "label": "KEEP", "category": ""}
+        self.api._write_index(index)
+        stale_preview = self.api.import_pack(
+            self.api.PackImportRequest(
+                **self._bundle(skins=[self._entry("stale")]), dryRun=True
+            )
+        )
+        self.assertEqual(stale_preview["skins"][0]["status"], "collides")
+        self.assertNotEqual(stale_preview["skins"][0]["resolved"], "stale")
 
     def test_confirm_imports_the_pack_and_records_provenance(self):
         bundle = self._bundle(

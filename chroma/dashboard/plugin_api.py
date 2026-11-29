@@ -246,7 +246,7 @@ def _restore_moved_files(moves: list[tuple[Path, Path]]) -> str:
         try:
             os.replace(current, source)
         except OSError as exc:
-            notes.append(f"could not restore {current.name}: {exc}")
+            notes.append(_safe_error(exc, f"could not restore {current.name}"))
     return "; ".join(notes)
 
 
@@ -299,7 +299,7 @@ def _trash_skin_group(
             moves.append((current, destination))
     except OSError as exc:
         note = _restore_moved_files(moves)
-        detail = f"could not move {current.name} to the trash: {exc}"
+        detail = _safe_error(exc, f"could not move {current.name} to the trash")
         raise HTTPException(500, f"{detail}; {note}" if note else detail) from exc
     return moves
 
@@ -349,8 +349,17 @@ def _read_index_for_update() -> dict[str, Any]:
 
 
 def _index_error(err: IndexUnreadableError) -> HTTPException:
-    """Turn an unreadable-index failure into an actionable 5xx for the caller."""
-    return HTTPException(500, str(err))
+    """Turn an unreadable-index failure into an actionable 5xx for the caller.
+
+    The exception names the absolute path and a copy's path: useful on disk,
+    unsafe over HTTP. The log keeps both; the caller gets the recovery step.
+    """
+    logger.error("chroma: %s", err, exc_info=True)
+    return HTTPException(
+        500,
+        "the provenance index is unreadable; a copy was kept beside it. "
+        "Repair or remove the file, then retry",
+    )
 
 
 def _write_index(index: dict[str, Any]) -> None:
@@ -365,8 +374,11 @@ def _write_index_or_500(index: dict[str, Any]) -> None:
     except OSError as exc:
         raise HTTPException(
             500,
-            f"could not update the skin provenance index ({_index_path()}): {exc}. "
-            f"Fix free space or permissions and retry.",
+            _safe_error(
+                exc,
+                "could not update the skin provenance index; "
+                "fix free space or permissions and retry",
+            ),
         ) from exc
 
 
@@ -379,6 +391,19 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_error(exc: BaseException, action: str) -> str:
+    """Log the raw failure; return an actionable client message with no paths.
+
+    A 500 detail is a public response body. Raw OSError and decoder text has
+    carried absolute home paths, temp filenames and byte offsets — none of which
+    tells the user what to do. Keep all of that in the SERVER log, where an
+    operator can act on it, and return only the action that failed here.
+    """
+    logger.error("chroma: %s: %s", action, exc, exc_info=True)
+    return action
+
 
 router = APIRouter()
 
@@ -666,6 +691,7 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
         )
     _check_name_length(name, "skin name")
     _refuse_reserved_prefix(name, "skin name")
+    _refuse_derived_name(name, "skin name")
     if name in CORE_NAMES:
         raise HTTPException(409, f"'{name}' collides with a built-in skin")
 
@@ -675,6 +701,17 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
     oversized = _theme_too_large(theme)
     if oversized:
         raise HTTPException(413, f"theme is too large: {oversized}")
+
+    # A colour bucket is an OBJECT. `.get()` is called on all three below, and a
+    # truthy list/string reached it as an unhandled 500 while a falsy one became
+    # a silently invented palette. Refuse the wrong type at the boundary, before
+    # any file is written, and name the field the caller must fix.
+    for field in ("colors", "darkColors", "lightColors"):
+        bucket = theme.get(field)
+        if bucket is not None and not isinstance(bucket, dict):
+            raise HTTPException(
+                400, f"'{field}' must be an object of colour tokens, not {type(bucket).__name__}"
+            )
 
     # `_skins_dir()` and not `Path(HERMES_HOME)`: the home is resolved per
     # request, and the override may be None.
@@ -773,13 +810,16 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
         # Checked inside the lock so two imports of one name cannot both pass.
         if target.exists():
             raise HTTPException(409, f"skin '{name}' already exists")
+        _refuse_stale_index_name(name, index, skins_dir)
 
         _assert_mint_capacity()
 
         try:
             _atomic_write_text(target, _dump_skin_yaml(data))
         except OSError as exc:
-            raise HTTPException(500, f"could not write the skin file {target.name}: {exc}") from exc
+            raise HTTPException(
+                500, _safe_error(exc, f"could not write the skin file {target.name}")
+            ) from exc
 
         # Record provenance in the same breath as the write. Order matters: the
         # skin file is the thing the engine reads, so it lands first; if we die
@@ -800,9 +840,12 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
             _unlink_quietly(target)
             raise HTTPException(
                 500,
-                f"the skin file was written but the provenance index could not be "
-                f"updated ({exc}); the file was rolled back, so nothing is orphaned. "
-                f"Fix free space or permissions and retry.",
+                _safe_error(
+                    exc,
+                    "the skin file was written but the provenance index could not be "
+                    "updated; the file was rolled back, so nothing is orphaned. "
+                    "Fix free space or permissions and retry",
+                ),
             ) from exc
 
         # The Desktop's converter reads only a skin's `colors` key, and this
@@ -822,8 +865,11 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
         except (OSError, HTTPException) as exc:
             raise HTTPException(
                 500,
-                f"the skin was imported but its gateway transports were not ({exc}); "
-                "delete it and import again",
+                _safe_error(
+                    exc,
+                    "the skin was imported but its gateway transports were not; "
+                    "delete it and import again",
+                ),
             ) from exc
 
     logger.info("wrote skin %s", target)
@@ -856,13 +902,38 @@ def _refuse_reserved_prefix(clean: str, field: str) -> None:
         )
 
 
-def _guard_name(value: str, *, field: str) -> str:
-    """Normalise and vet a user-supplied skin name. The name becomes a path."""
+def _refuse_derived_name(clean: str, field: str) -> None:
+    """Refuse a skin name in the derived-transport namespace.
+
+    Every owned skin is projected into `<skin>-light.yaml` and
+    `<skin>-dark.yaml`. Allowing a first-class skin to take one of those names
+    gives TWO store entries one file: whichever skin writes last replaces the
+    other's palette, and deleting the owner trashes the other's file. Refuse at
+    creation, where the caller can choose another name, rather than at mint time,
+    where the collision is a 500 after files have moved.
+    """
+    if clean.endswith(("-light", "-dark")):
+        raise HTTPException(
+            400,
+            f"{field} may not end with '-light' or '-dark' — those names are "
+            "reserved for the per-mode transports derived from a skin",
+        )
+
+
+def _guard_name(value: str, *, field: str, allow_derived: bool = False) -> str:
+    """Normalise and vet a user-supplied skin name. The name becomes a path.
+
+    Creating a name reserves the transport suffix namespace. Lookup paths such
+    as delete, export and a rename's SOURCE pass ``allow_derived=True``: a skin
+    written before this rule must stay readable and removable.
+    """
     clean = (value or "").strip().lower()
     if _is_unsafe_name(clean):
         raise HTTPException(400, f"{field} must be a slug (lower-case, hyphens)")
     _check_name_length(clean, field)
     _refuse_reserved_prefix(clean, field)
+    if not allow_derived:
+        _refuse_derived_name(clean, field)
     if clean in CORE_NAMES:
         raise HTTPException(409, f"'{clean}' is a built-in skin")
     return clean
@@ -884,6 +955,27 @@ def _owned_record(name: str, index: dict[str, Any] | None = None) -> dict[str, A
     if not isinstance(record, dict):
         raise HTTPException(404, f"'{name}' is not a skin Chroma manages")
     return record
+
+
+def _refuse_stale_index_name(name: str, index: dict[str, Any], skins_dir: Path) -> None:
+    """Refuse to reuse a name whose owned record outlived its skin file.
+
+    A missing file with a provenance record is a crash artefact, not a vacant
+    slot: overwriting the record replaces its source, label and category without
+    a word. An UNowned record (no `source`) is stale bookkeeping and may be
+    reclaimed; that is what the existing orphan `force` path relies on.
+    """
+    record = index.get(name)
+    if (skins_dir / f"{name}.yaml").exists() or not isinstance(record, dict):
+        return
+    if not record.get("source"):
+        return
+    raise HTTPException(
+        409,
+        f"'{name}' has a stale provenance record whose skin file is missing; "
+        f"restore {name}.yaml from the trash or remove that stale record before "
+        "reusing the name",
+    )
 
 
 def _rewrite_skin_name(path: Path, old_name: str, new_name: str) -> None:
@@ -945,22 +1037,23 @@ def _rollback_rename(
     try:
         current: str | None = dst.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        notes.append(f"could not read {dst.name} ({exc})")
+        notes.append(_safe_error(exc, f"could not read {dst.name}"))
         current = None
 
     if current == original_text and not src.exists():
         try:
             os.replace(dst, src)
         except OSError as exc:
-            notes.append(f"the skin could not be put back ({exc}); it is still at {dst}")
+            notes.append(_safe_error(exc, "the skin could not be put back"))
     elif not src.exists():
         try:
             _atomic_write_text(src, original_text)
             _unlink_quietly(dst)
         except OSError as exc:
             notes.append(
-                f"the skin could not be restored to {src} ({exc}); it is still at {dst} "
-                f"under its new name '{dst.stem}'"
+                _safe_error(
+                    exc, f"the skin could not be restored to {src.name} under '{dst.stem}'"
+                )
             )
     else:
         notes.append(f"{src.name} already exists; {dst.name} was left untouched")
@@ -976,7 +1069,7 @@ def _rollback_rename(
         try:
             os.replace(destination, source)
         except OSError as exc:
-            notes.append(f"could not restore {destination.name}: {exc}")
+            notes.append(_safe_error(exc, f"could not restore {destination.name}"))
     return "; ".join(notes)
 
 
@@ -995,7 +1088,7 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
     from the backend's own unindexed listing, after saying so on the card.
     Nothing is ever unlinked; forced or not, the file goes to the trash.
     """
-    clean = _guard_name(name, field="skin name")
+    clean = _guard_name(name, field="skin name", allow_derived=True)
 
     skins_dir = _skins_dir()
     target = skins_dir / f"{clean}.yaml"
@@ -1030,8 +1123,11 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
                 note = _restore_moved_files(moves)
                 raise HTTPException(
                     500,
-                    f"the vanished skin's record could not be removed: {exc}; "
-                    f"{note or 'the files were restored'}",
+                    _safe_error(
+                        exc,
+                        "the vanished skin's record could not be removed; "
+                        f"{note or 'the files were restored'}",
+                    ),
                 ) from exc
             _invalidate_owned_pairs_cache()
             return {
@@ -1085,8 +1181,11 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
             note = _restore_moved_files(moves)
             raise HTTPException(
                 500,
-                "the skin was moved to the trash but the provenance index "
-                f"could not be updated: {exc}; {note or 'the files were restored'}",
+                _safe_error(
+                    exc,
+                    "the skin was moved to the trash but the provenance index could not "
+                    f"be updated; {note or 'the files were restored'}",
+                ),
             ) from exc
         _invalidate_owned_pairs_cache()
 
@@ -1106,7 +1205,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
     skin name: the gateway holds the OLD name until something sets it again, and
     a rename that skips that leaves the CLI on a skin that no longer exists.
     """
-    source = _guard_name(req.source, field="current name")
+    source = _guard_name(req.source, field="current name", allow_derived=True)
     target = _guard_name(req.target, field="new name")
 
     if source == target:
@@ -1130,6 +1229,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
             raise HTTPException(404, f"'{source}' has no skin file")
         if dst.exists():
             raise HTTPException(409, f"'{target}' already exists")
+        _refuse_stale_index_name(target, index, skins_dir)
 
         # The ORIGINAL bytes, read before anything moves. A rollback has to put
         # back BOTH halves of the rename: the path AND the content. Restoring
@@ -1148,7 +1248,9 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
             os.replace(src, dst)
             moves.append((src, dst))
         except OSError as exc:
-            raise HTTPException(500, f"could not move the skin file to {dst}: {exc}") from exc
+            raise HTTPException(
+                500, _safe_error(exc, f"could not move the skin file to {dst.name}")
+            ) from exc
         for mode in ("light", "dark"):
             sp = skins_dir / f"{source}-{mode}.yaml"
             dp = skins_dir / f"{target}-{mode}.yaml"
@@ -1159,7 +1261,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
                 raise HTTPException(
                     500,
                     f"could not move {sp.name} to {dp.name}: a transport already exists at "
-                    f"{dp}; {note or 'the rename was rolled back'}",
+                    f"{dp.name}; {note or 'the rename was rolled back'}",
                 )
             try:
                 os.replace(sp, dp)
@@ -1167,8 +1269,11 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
                 note = _rollback_rename(src, dst, original_text, moves)
                 raise HTTPException(
                     500,
-                    f"could not move {sp.name} to {dp.name}: {exc}; "
-                    f"{note or 'the rename was rolled back'}",
+                    _safe_error(
+                        exc,
+                        f"could not move {sp.name} to {dp.name}; "
+                        f"{note or 'the rename was rolled back'}",
+                    ),
                 ) from exc
             moves.append((sp, dp))
 
@@ -1181,8 +1286,11 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
             note = _rollback_rename(src, dst, original_text, moves)
             raise HTTPException(
                 500,
-                f"could not rewrite the renamed skin {dst}: {exc}; "
-                f"{note or 'the rename was rolled back'}.",
+                _safe_error(
+                    exc,
+                    f"could not rewrite the renamed skin {dst.name}; "
+                    f"{note or 'the rename was rolled back'}.",
+                ),
             ) from exc
 
         index.pop(source, None)
@@ -1214,8 +1322,11 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
             )
             raise HTTPException(
                 500,
-                f"the skin was moved but the provenance index could not be updated "
-                f"({exc}); {rolled}. Fix free space or permissions and retry.",
+                _safe_error(
+                    exc,
+                    "the skin was moved but the provenance index could not be updated; "
+                    f"{rolled}. Fix free space or permissions and retry",
+                ),
             ) from exc
         _invalidate_owned_pairs_cache()
 
@@ -1250,7 +1361,7 @@ def export_skins(name: str = "") -> dict[str, Any]:
         return _read_skin_text(path)
 
     if name:
-        clean = _guard_name(name, field="skin name")
+        clean = _guard_name(name, field="skin name", allow_derived=True)
         _owned_record(clean)
         return {
             "ok": True,
@@ -1270,7 +1381,9 @@ def export_skins(name: str = "") -> dict[str, Any]:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
-            unreadable.append({"name": skin, "error": str(exc)})
+            unreadable.append(
+                {"name": skin, "error": _safe_error(exc, f"{skin} is not readable as UTF-8")}
+            )
             continue
         files.append({"name": skin, "yaml": text})
     return {
@@ -1532,14 +1645,22 @@ def _write_categories_or_500(categories: list[dict[str, Any]]) -> None:
     except OSError as exc:
         raise HTTPException(
             500,
-            f"could not update the category store ({_categories_path()}): {exc}. "
-            f"Fix free space or permissions and retry.",
+            _safe_error(
+                exc,
+                "could not update the category store; "
+                "fix free space or permissions and retry",
+            ),
         ) from exc
 
 
 def _category_error(exc: IndexUnreadableError) -> HTTPException:
     """Turn an unreadable-categories failure into an actionable 5xx for the caller."""
-    return HTTPException(500, str(exc))
+    logger.error("chroma: %s", exc, exc_info=True)
+    return HTTPException(
+        500,
+        "the category store is unreadable; a copy was kept beside it. "
+        "Repair or remove the file, then retry",
+    )
 
 
 def _sorted_categories(categories: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1575,11 +1696,12 @@ def _read_skin_text(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise HTTPException(
-            500, f"the skin file {path.name} is not readable UTF-8 ({exc})"
+            500,
+            _safe_error(exc, f"the skin file {path.name} is not readable UTF-8"),
         ) from exc
     except OSError as exc:
         raise HTTPException(
-            500, f"the skin file {path.name} could not be read ({exc})"
+            500, _safe_error(exc, f"the skin file {path.name} could not be read")
         ) from exc
 
 
@@ -1791,7 +1913,9 @@ def _effective_roles(authored: dict[str, str], change: dict[str, str]) -> dict[s
     return merged
 
 
-def _editor_name(value: str, *, field: str, builtin_hint: bool) -> str:
+def _editor_name(
+    value: str, *, field: str, builtin_hint: bool, allow_derived: bool = True
+) -> str:
     """Normalise and vet a user-supplied name that becomes a filename.
 
     When a built-in is the problem, the refusal NAMES the override route: a
@@ -1802,6 +1926,8 @@ def _editor_name(value: str, *, field: str, builtin_hint: bool) -> str:
         raise HTTPException(400, f"{field} must be a slug (lower-case, hyphens)")
     _check_name_length(clean, field)
     _refuse_reserved_prefix(clean, field)
+    if not allow_derived:
+        _refuse_derived_name(clean, field)
     if clean in CORE_NAMES:
         if builtin_hint:
             raise HTTPException(
@@ -2025,7 +2151,9 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
         try:
             _atomic_write_text(target, _dump_skin_yaml(data))
         except OSError as exc:
-            raise HTTPException(500, f"could not write the skin file {target.name}: {exc}") from exc
+            raise HTTPException(
+                500, _safe_error(exc, f"could not write the skin file {target.name}")
+            ) from exc
 
         # The per-mode transports are minted AFTER the index write (below): a
         # failed index write rolls the skin file back, and transports written
@@ -2054,9 +2182,11 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
                 pass
             raise HTTPException(
                 500,
-                f"the skin file was rewritten but the provenance index could not be "
-                f"updated ({exc}); the file was rolled back. Fix free space or "
-                f"permissions and retry.",
+                _safe_error(
+                    exc,
+                    "the skin file was rewritten but the provenance index could not be "
+                    "updated; the file was rolled back. Fix free space or permissions and retry",
+                ),
             ) from exc
 
         # The Desktop's converter reads only a skin's `colors` key, so this
@@ -2069,8 +2199,11 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
         except OSError as exc:
             raise HTTPException(
                 500,
-                f"the skin was saved but its gateway transports were not ({exc}); "
-                "apply another theme before trusting the Desktop to paint this one",
+                _safe_error(
+                    exc,
+                    "the skin was saved but its gateway transports were not; "
+                    "apply another theme before trusting the Desktop to paint this one",
+                ),
             ) from exc
 
     logger.info("rewrote skin %s", clean)
@@ -2153,7 +2286,8 @@ def put_override(scene: str, req: OverrideRequest) -> dict[str, Any]:
             _write_overrides(overrides)
         except OSError as exc:
             raise HTTPException(
-                500, f"could not write the overrides file ({_overrides_path()}): {exc}"
+                500, _safe_error(exc, "could not write the overrides file; "
+                             "fix free space or permissions and retry")
             ) from exc
 
         try:
@@ -2173,7 +2307,11 @@ def put_override(scene: str, req: OverrideRequest) -> dict[str, Any]:
             except OSError:
                 pass
             raise HTTPException(
-                500, f"could not re-mint the transport skins for '{clean}' ({exc}); the override was rolled back"
+                500, _safe_error(
+                    exc,
+                    f"could not re-mint the transport skins for '{clean}'; "
+                    "the override was rolled back",
+                )
             ) from exc
 
     logger.info("wrote override for %s", clean)
@@ -2221,7 +2359,9 @@ def delete_override(scene: str) -> dict[str, Any]:
                     _mint_transport(clean, mode, {str(k): str(v) for k, v in palette.items()})
                 except OSError as exc:
                     raise HTTPException(
-                        500, f"could not restore the authored transport for '{clean}' ({exc})"
+                        500, _safe_error(
+                            exc, f"could not restore the authored transport for '{clean}'"
+                        )
                     ) from exc
                 restored[mode] = palette
 
@@ -2230,7 +2370,8 @@ def delete_override(scene: str) -> dict[str, Any]:
             _write_overrides(overrides)
         except OSError as exc:
             raise HTTPException(
-                500, f"could not write the overrides file ({_overrides_path()}): {exc}"
+                500, _safe_error(exc, "could not write the overrides file; "
+                             "fix free space or permissions and retry")
             ) from exc
 
     logger.info("reset override for %s", clean)
@@ -2402,16 +2543,28 @@ def _free_duplicate_name(base: str, index: dict[str, Any], skins_dir: Path) -> t
     "Free" means BOTH no file on disk AND no record in the index: either alone
     would collide — a file this call would overwrite, or a name the picker still
     resolves. Callers hold `_INDEX_LOCK`, so the check and the write are one step.
+
+    The suffix is part of the LENGTH budget, not an afterthought. Appending `-2`
+    to an already-capped name produced a 66-character file the writer accepted
+    and every name-addressed route then refused, so the base is shortened to fit
+    and the candidate is passed through the full name guard before use.
     """
     for attempt in range(MAX_DUPLICATE_NAMES):
-        candidate = base if attempt == 0 else f"{base}-{attempt + 1}"
+        suffix = "" if attempt == 0 else f"-{attempt + 1}"
+        if len(base) + len(suffix) > MAX_SKIN_NAME_CHARS:
+            base = base[: MAX_SKIN_NAME_CHARS - len(suffix)]
+        candidate = base + suffix
+        try:
+            candidate = _guard_name(candidate, field="new name")
+        except HTTPException:
+            continue
         if candidate in index or (skins_dir / f"{candidate}.yaml").exists():
             continue
         return candidate, candidate != base
     raise HTTPException(
-        422,
-        f"no free name left for '{base}' (tried '{base}' through "
-        f"'{base}-{MAX_DUPLICATE_NAMES}'); delete a skin or choose another name",
+        400,
+        f"no usable free name for '{base}' fits within {MAX_SKIN_NAME_CHARS} "
+        "characters; choose a shorter name",
     )
 
 
@@ -2486,8 +2639,11 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
                 raise
             raise HTTPException(
                 500,
-                f"could not write the skin files for {target.name}: {exc}; "
-                f"rolled back {len(created)} file(s)",
+                _safe_error(
+                    exc,
+                    f"could not write the skin files for {target.name}; "
+                    f"rolled back {len(created)} file(s)",
+                ),
             ) from exc
 
         index[to] = _new_owned_record(
@@ -2513,9 +2669,12 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
                 _unlink_quietly(path)
             raise HTTPException(
                 500,
-                f"the skin file was written but the provenance index could not be "
-                f"updated ({exc}); the file was rolled back, so nothing is orphaned. "
-                f"Fix free space or permissions and retry.",
+                _safe_error(
+                    exc,
+                    "the skin file was written but the provenance index could not be "
+                    "updated; the file was rolled back, so nothing is orphaned. "
+                    "Fix free space or permissions and retry",
+                ),
             ) from exc
         _invalidate_owned_pairs_cache()
 
@@ -2533,7 +2692,17 @@ PACKS_DIRNAME = "packs"
 PACK_FORMAT_VERSION = 1
 MAX_PACK_SKINS = 512
 MAX_TOTAL_SKINS = 2048
+# `_atomic_write_text` writes `<slug>.<8 random chars>.tmp` beside the record.
+# On NTFS a 255-byte component allows a 242-character slug; 243 made the TEMP
+# name too long and the filesystem's [Errno 22] reached the client with the
+# absolute home path in it. Cap the slug where it becomes a filename.
+MAX_PACK_SLUG_CHARS = 242
 TRASH_RETENTION_DAYS = 30
+# The purge cutoff is a float Unix timestamp. A very large positive `int` cannot
+# be converted to one, so an unbounded query parameter turned a typo into a 500.
+# 36 500 days is a century: beyond any recoverable-trash use, small enough to
+# survive the arithmetic. The bound is named in the 400 so it is actionable.
+MAX_TRASH_RETENTION_DAYS = 36500
 
 
 def _derived_transport_names() -> set[str]:
@@ -2610,7 +2779,22 @@ def _packs_dir() -> Path:
     return d
 
 
+def _check_pack_slug(slug: str) -> None:
+    """Refuse a pack slug too long to be a filename with its atomic temp name.
+
+    The filesystem would raise a path-bearing OSError for what is really a bad
+    input, and the client would see an absolute home path in a 500 detail.
+    """
+    if len(slug) > MAX_PACK_SLUG_CHARS:
+        raise HTTPException(
+            400,
+            f"pack slug is too long (max {MAX_PACK_SLUG_CHARS} characters after "
+            "slugifying); choose a shorter pack name",
+        )
+
+
 def _pack_path(slug: str) -> Path:
+    _check_pack_slug(slug)
     return _packs_dir() / f"{slug}.json"
 
 
@@ -2742,14 +2926,27 @@ def _derive_gateway(name: str, skins_dir: Path) -> dict[str, str]:
     return gw
 
 
-def _free_slug(base: str, skins_dir: Path) -> str:
-    """The first free `<base>-N` name, for a preview's rename-to-suffix."""
-    n = 2
-    for _ in range(MAX_TOTAL_SKINS):
-        candidate = f"{base}-{n}"
-        if not (skins_dir / f"{candidate}.yaml").exists():
-            return candidate
-        n += 1
+def _free_slug(base: str, skins_dir: Path, index: dict[str, Any] | None = None) -> str:
+    """The first free `<base>-N` name a preview may honestly promise.
+
+    A proposal that confirm's own validator refuses is worse than no proposal:
+    the pane writes the bytes under that name and the user cannot open, edit or
+    delete the result. Apply the same length guard as the duplicate allocator,
+    and check the index as well as the filesystem so a stale owned key is not
+    offered as free. Kept at 409 on exhaustion: that refusal already has a test.
+    """
+    if index is None:
+        index = _read_index()
+    for n in range(2, MAX_TOTAL_SKINS + 2):
+        suffix = f"-{n}"
+        stem = base[: MAX_SKIN_NAME_CHARS - len(suffix)]
+        try:
+            candidate = _guard_name(stem + suffix, field="resolved skin name")
+        except HTTPException:
+            continue
+        if candidate in index or (skins_dir / f"{candidate}.yaml").exists():
+            continue
+        return candidate
     raise HTTPException(
         409, f"no free name left for '{base}' — delete a skin before importing more"
     )
@@ -2851,12 +3048,13 @@ def export_pack(req: PackExportRequest) -> dict[str, Any]:
     slug = _slugify(name)
     if _is_unsafe_name(slug):
         raise HTTPException(400, "pack name must produce a slug (letters, digits, hyphens)")
+    _check_pack_slug(slug)
 
     skins_dir = _skins_dir()
     index = _read_index()
     bundle_skins: list[dict[str, Any]] = []
     for member in req.members:
-        clean = _guard_name(member, field="member name")
+        clean = _guard_name(member, field="member name", allow_derived=True)
         path = skins_dir / f"{clean}.yaml"
         if not path.is_file():
             raise HTTPException(400, f"pack member '{clean}' has no skin file")
@@ -2899,7 +3097,9 @@ def export_pack(req: PackExportRequest) -> dict[str, Any]:
             + "\n",
         )
     except OSError as exc:
-        raise HTTPException(500, f"could not write the pack record ({_pack_path(slug).name}): {exc}") from exc
+        raise HTTPException(
+            500, _safe_error(exc, f"could not write the pack record {slug}.json")
+        ) from exc
 
     logger.info("exported pack %s (%d skins)", slug, len(bundle_skins))
     return bundle
@@ -2942,7 +3142,9 @@ def _validate_bundle_skins(req: PackImportRequest) -> list[dict[str, Any]]:
             raise HTTPException(400, "every pack skin needs a string 'name'")
         # A name is a slug, never a path fragment: `_editor_name` refuses '../x',
         # 'a/b', a reserved device name and a built-in.
-        clean = _editor_name(raw_name, field="skin name", builtin_hint=False)
+        clean = _editor_name(
+            raw_name, field="skin name", builtin_hint=False, allow_derived=False
+        )
         light = _normalise_palette(entry.get("light") or {}, what=f"light palette of '{clean}'")
         dark = _normalise_palette(entry.get("dark") or {}, what=f"dark palette of '{clean}'")
         typography = _normalise_typography(entry.get("typography") or {})
@@ -3085,13 +3287,25 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
     name = (req.name or "").strip()
     slug = _slugify(name)
     pack_slug = slug if slug and not _is_unsafe_name(slug) else ""
+    _check_pack_slug(pack_slug)
     skins_dir = _skins_dir()
 
     if req.dryRun:
+        # The preview must see the same two stores confirm writes to: a name
+        # with a stale owned record is not free even when its file is gone.
+        index = _read_index()
         entries: list[dict[str, Any]] = []
         for skin in parsed:
             target = skins_dir / f"{skin['name']}.yaml"
-            if not target.is_file():
+            record = index.get(skin["name"])
+            stale_owned = (
+                not target.is_file()
+                and isinstance(record, dict)
+                and bool(record.get("source"))
+            )
+            if stale_owned:
+                status, resolved = "collides", _free_slug(skin["name"], skins_dir, index)
+            elif not target.is_file():
                 status, resolved = "new", skin["name"]
             else:
                 existing_light, existing_dark = _skin_palettes(target)
@@ -3103,7 +3317,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
                 ):
                     status, resolved = "identical", skin["name"]
                 else:
-                    status, resolved = "collides", _free_slug(skin["name"], skins_dir)
+                    status, resolved = "collides", _free_slug(skin["name"], skins_dir, index)
             entries.append({"name": skin["name"], "status": status, "resolved": resolved})
         known_cats = set(BUILTIN_CATEGORY_IDS) | _known_category_ids(_read_categories())
         cat_plan = [
@@ -3169,6 +3383,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
                         f"'{skin['name']}' already exists with a different palette; the "
                         f"preview resolves this to a new name — import the renamed bundle",
                     )
+                _refuse_stale_index_name(skin["name"], index, skins_dir)
 
                 data: dict[str, Any] = {"name": skin["name"], "description": skin["label"]}
                 if skin["light"]:
@@ -3242,7 +3457,9 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
             _restore_categories(original_categories)
             raise HTTPException(
                 500,
-                f"the pack import failed part-way ({exc}); everything it wrote was rolled back",
+                _safe_error(
+                    exc, "the pack import failed part-way; everything it wrote was rolled back"
+                ),
             ) from exc
 
     _invalidate_owned_pairs_cache()
@@ -3291,7 +3508,9 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise HTTPException(500, f"the pack record {path.name} is unreadable ({exc})") from exc
+        raise HTTPException(
+            500, _safe_error(exc, f"the pack record {path.name} is unreadable")
+        ) from exc
     members = record.get("members") if isinstance(record, dict) else []
     if not isinstance(members, list):
         members = []
@@ -3348,15 +3567,20 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
                 note = rollback_note()
                 raise HTTPException(
                     500,
-                    f"could not update the skin provenance index ({_index_path()}): {exc}. "
-                    f"Fix free space or permissions and retry{note}.",
+                    _safe_error(
+                        exc,
+                        "could not update the skin provenance index; fix free space or "
+                        f"permissions and retry{note}.",
+                    ),
                 ) from exc
         _invalidate_owned_pairs_cache()
 
     try:
         path.unlink()
     except OSError as exc:
-        raise HTTPException(500, f"could not remove the pack record {path.name}: {exc}") from exc
+        raise HTTPException(
+            500, _safe_error(exc, f"could not remove the pack record {path.name}")
+        ) from exc
 
     logger.info("deleted pack %s (withSkins=%s, removed %d)", clean, withSkins, len(removed))
     return {"ok": True, "slug": clean, "removedSkins": removed}
@@ -3366,11 +3590,12 @@ def purge_trash(retention_days: int = TRASH_RETENTION_DAYS) -> dict[str, Any]:
     # A negative retention makes every file older than the future cutoff, so a
     # typo destroys the WHOLE recoverable trash instead of the old tail. Refuse
     # it at the boundary; zero ("purge everything now") stays legal.
-    if retention_days < 0:
+    if retention_days < 0 or retention_days > MAX_TRASH_RETENTION_DAYS:
         raise HTTPException(
             400,
-            "retention_days must be zero or positive; a negative value would "
-            "purge the whole trash",
+            f"retention_days must be between 0 and {MAX_TRASH_RETENTION_DAYS} "
+            f"(100 years); a negative value would purge the whole trash, and a "
+            "larger one overflows the date arithmetic",
         )
     trash = _trash_dir()
     cutoff = datetime.now(timezone.utc).timestamp() - retention_days * 86400

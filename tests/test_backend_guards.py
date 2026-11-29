@@ -117,6 +117,30 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(trashed.name.endswith(".yaml"))
 
 
+    def test_client_errors_never_carry_raw_exception_text_or_absolute_paths(self):
+        """R1-F4 — `HTTPException(500, str(exc))` leaked decoder text and, on a
+        failed write, the absolute home path. The log keeps those details."""
+        from fastapi import HTTPException
+
+        bad = self.api._skins_dir() / "bad.yaml"
+        bad.write_bytes(b"name: 'bad'\ndescription: 'caf\xe9'\n")
+        with self.assertRaises(HTTPException) as ctx:
+            self.api._read_skin_text(bad)
+        detail = str(ctx.exception.detail)
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn("bad.yaml", detail)
+        self.assertNotIn("codec", detail)
+        self.assertNotIn(str(self.home), detail)
+
+        (self.api._index_path()).write_text("{ broken", encoding="utf-8")
+        with self.assertRaises(HTTPException) as ctx:
+            self._import("mine")
+        detail = str(ctx.exception.detail)
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn("index", detail.lower())
+        self.assertNotIn(str(self.home), detail)
+        self.assertNotIn("Traceback", detail)
+
     # --- line separators (the data-loss blocker) -------------------------------
 
     def test_a_line_separator_in_type_is_refused_not_written(self):

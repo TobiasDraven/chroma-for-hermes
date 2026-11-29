@@ -208,7 +208,8 @@ def test_duplicate_partial_mint_failure_leaves_no_file_or_record(api):
         api._atomic_write_text = atomic
 
     assert caught.value.status_code == 500
-    assert "fork-dark.yaml" in str(caught.value.detail)
+    assert "rolled back 2 file(s)" in str(caught.value.detail)
+    assert "dark transport write failed" not in str(caught.value.detail)
     assert list(api._skins_dir().glob("fork*.yaml")) == []
     assert api._read_index() == {}
     assert names_in_list(api) == []
@@ -362,6 +363,29 @@ def test_purge_trash_rejects_negative_retention(api, days):
         api.purge_trash(retention_days=days)
     assert caught.value.status_code in (400, 422)
     assert keep.is_file() and keep.read_text(encoding="utf-8") == "recoverable"
+
+
+def test_unbounded_inputs_are_refused_without_leaking_a_path(api):
+    """R1-F2/F3 — an overflowing retention and an overlength pack slug both
+    surfaced as 500s; the pack one echoed the absolute home path to the client."""
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as purge:
+        api.purge_trash(retention_days=10**400)
+    assert purge.value.status_code == 400
+    assert "36500" in str(purge.value.detail), purge.value.detail
+
+    for call in (
+        lambda: api.export_pack(api.PackExportRequest(name="p" * 300, members=[])),
+        lambda: api.import_pack(
+            api.PackImportRequest(chroma_pack=1, name="p" * 300, skins=[], dryRun=True)
+        ),
+    ):
+        with pytest.raises(HTTPException) as caught:
+            call()
+        assert caught.value.status_code == 400, caught.value.detail
+        assert "slug" in str(caught.value.detail).lower()
+        assert str(api._home()) not in str(caught.value.detail)
 
 
 # --- M5/M7: script gates actually assert what they document -------------------
