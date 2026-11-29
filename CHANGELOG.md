@@ -7,6 +7,22 @@ Notable changes to Chroma are documented here. This project uses
 
 ### Added
 
+- **`chroma_theme`, the tool an agent calls to author a skin.** It takes two
+  seed colours and optional name/category, derives the token set with
+  `palette.py`, passes every refusal `plugin_api` enforces (name gate, title and
+  description limits, control characters, category vocabulary), writes the skin
+  through the P2 ordered writer with its `.origins` bit, records the index entry
+  under the lock, and hands the result to the session. The fake-ctx tests cover
+  the file, the index, the transport, the event and every refusal path.
+- **Delivery with a pending fallback.** `chroma/chroma_delivery.py` takes the
+  context `register()` already holds and emits the bare event name
+  `skins.changed`, which the host prefixes to `plugin.chroma.skins.changed`.
+  The ack the host returns is a socket ack, not an apply, so the tool always
+  records a pending entry in the sidecar keyed by profile, and reports
+  `applied: False`. A closed pane therefore still receives on its next mount.
+- **`GET /pending` and `POST /pending/ack`** in the dashboard, so the pane reads
+  the record it has not taken and acks it exactly once. `ack_pending` is
+  idempotent and 404s a name that is not pending.
 - **A store seam the agent half can import.** `chroma/chroma_store.py` holds the
   index, lock, name-gate and allocator primitives with the standard library
   only; the resolved skins directory is a parameter, so a tool and the dashboard
@@ -22,6 +38,17 @@ Notable changes to Chroma are documented here. This project uses
   path to derive a token from two seeds — standard library only. Parity with
   the desktop's `color.ts` is pinned by a node fixture the test runs: 200 seeds,
   worst ΔL 2.2e-16, zero hex mismatches.
+
+### Changed
+
+- **`chroma_skin_files.py` split at its two real seams:**
+  `chroma/chroma_yaml.py` holds the hand-rolled codec (dump, read, the
+  control-character refusal), and `chroma/chroma_pending.py` holds the pending
+  sidecar (profile key, lock, atomic write, idempotent ack). Both are shared by
+  the agent half and the dashboard, and both had pushed one file past the repo's
+  500-line gate. `chroma_skin_files.py` keeps the ordered writer and re-exports
+  the moved names, so the path-loaded dashboard and every existing call site are
+  untouched. No behaviour change; the test count is identical before and after.
 
 ## [2.11.2] - 2026-11-29
 
