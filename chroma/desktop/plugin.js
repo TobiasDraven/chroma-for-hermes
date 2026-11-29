@@ -1643,12 +1643,19 @@ async function reorderCategories(ids) {
   })
 }
 
-/** PURE: the id createCategory will mint. Mirrors plugin_api.py's _slugify
- *  exactly: lower-case, runs of non-[a-z0-9] collapsed to one dash, trimmed at
- *  both ends. Unicode letters are NOT alphanumeric to that regex either. */
+/** The backend caps a MINTED id at its skin-name limit (64), in `_slugify_id`.
+ *  Mirrored here so the preview cannot promise an id the backend would shorten. */
+const CATEGORY_ID_MAX = 64
+
+/** PURE: the id createCategory will mint. Mirrors `_slugify_id`: lower-case,
+ *  runs of non-[a-z0-9] collapsed to one dash, trimmed at both ends, then cut at
+ *  the cap with any hyphen the cut left removed. Unicode letters are NOT
+ *  alphanumeric to that regex either, and `_slugify` itself stays unbounded
+ *  because it normalises ids that already exist. */
 function categorySlug(value) {
-  return String(value == null ? '' : value).trim().toLowerCase()
+  const slug = String(value == null ? '' : value).trim().toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return slug.slice(0, CATEGORY_ID_MAX).replace(/-+$/, '')
 }
 
 /** PURE: a new FULL id list with the item at `index` moved one slot up/down.

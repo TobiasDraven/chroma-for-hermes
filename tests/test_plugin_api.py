@@ -33,6 +33,20 @@ API_PATH = Path(
 )
 
 
+def read_json_file(path: Path):
+    """Parse a file this test just wrote, failing with the path in the message.
+
+    A bare `json.loads` reports a JSONDecodeError with no path and no body, which
+    is exactly the wrong message for a sweep test: it would read as "the JSON is
+    broken" when the real defect could be "the file is not there" or "the wrong
+    file was written".
+    """
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AssertionError(f"{path} is not readable JSON: {exc}") from exc
+
+
 def load_api(hermes_home: Path):
     spec = importlib.util.spec_from_file_location("chroma_plugin_api_under_test", API_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -50,6 +64,15 @@ class BackendTestCase(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def _client(self):
+        """Exercise the real routes, not just the decorated Python functions."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(self.api.router)
+        return TestClient(app, raise_server_exceptions=False)
 
 
 class YamlEmitterTests(BackendTestCase):
@@ -1854,6 +1877,197 @@ class CategoryStoreTests(EditorTestCase):
         self.assertEqual(list(self.api.BUILTIN_CATEGORY_IDS), pane_ids)
 
 
+class CategoryLifecycleTests(PackTestCase):
+    """Stage 3 — category rename, full-list reorder, dense order, route refusals.
+
+    Every assertion here drives a real HTTP route through TestClient, because the
+    pane calls these routes — not the decorated Python functions directly.
+    """
+
+    def _mkcat(self, cid="", title="My Category"):
+        return self.api.create_category(self.api.CategoryCreateRequest(id=cid, title=title))
+
+    def _skins_bytes(self):
+        """Snapshot of every SKIN YAML file, per-mode transports included.
+
+        The `.chroma/` sidecar is deliberately excluded: the category record
+        itself must change. A count would not catch a byte rewrite, which is
+        exactly what a rename must never do to a skin.
+        """
+        skins = Path(self.home) / "skins"
+        return {str(p.relative_to(skins)): p.read_bytes() for p in skins.rglob("*.yaml")}
+
+    def _orders(self):
+        base = len(self.api.BUILTIN_CATEGORY_IDS)
+        records = self.api._read_categories()
+        return [(r["id"], r["order"]) for r in records], base
+
+    def test_rename_keeps_the_id_on_three_assigned_skins_and_rewrites_no_skin_bytes(self):
+        self._mkcat("neon", "Neon")
+        for name in ("alpha", "beta", "gamma"):
+            self._import(name)
+            self.api.put_skin(name, self.api.ScenePaletteRequest(category="neon"))
+        before = self._skins_bytes()
+
+        response = self._client().patch("/categories/neon", json={"title": "Neon Deluxe"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"ok": True, "id": "neon", "title": "Neon Deluxe"})
+        self.assertEqual(self._skins_bytes(), before, "a title rename must not rewrite skin bytes")
+        index = self.api._read_index()
+        for name in ("alpha", "beta", "gamma"):
+            self.assertEqual(index[name]["category"], "neon", name)
+        listing = self.api.list_categories()
+        self.assertEqual([c["id"] for c in listing["categories"]], ["neon"])
+        self.assertEqual(listing["categories"][0]["title"], "Neon Deluxe")
+
+    def test_rename_slugifies_the_path_but_never_changes_the_stored_id(self):
+        self._mkcat("my-cat", "My Cat")
+        response = self._client().patch("/categories/My_Cat", json={"title": "Better Cat"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["id"], "my-cat")
+        self.assertEqual([c["id"] for c in self.api.list_categories()["categories"]], ["my-cat"])
+
+    def test_rename_refuses_an_unknown_top_level_field_with_400(self):
+        self._mkcat("neon", "Neon")
+        response = self._client().patch(
+            "/categories/neon", json={"title": "Better", "id": "hijack"}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("id", response.json()["detail"])
+        self.assertEqual(self.api.list_categories()["categories"][0]["title"], "Neon")
+
+    def test_rename_refuses_an_empty_title_and_names_an_unknown_id(self):
+        self._mkcat("neon", "Neon")
+        client = self._client()
+        blank = client.patch("/categories/neon", json={"title": "   "})
+        self.assertEqual(blank.status_code, 400, blank.text)
+        self.assertIn("title", blank.json()["detail"])
+        unknown = client.patch("/categories/ghost", json={"title": "Ghost"})
+        self.assertEqual(unknown.status_code, 404, unknown.text)
+        self.assertIn("ghost", unknown.json()["detail"])
+
+    def test_rename_allows_a_title_whose_slug_is_another_category_id(self):
+        self._mkcat("alpha", "Alpha")
+        self._mkcat("beta", "Beta")
+        self._import("mine")
+        self.api.put_skin("mine", self.api.ScenePaletteRequest(category="beta"))
+        response = self._client().patch("/categories/beta", json={"title": "Alpha"})
+        self.assertEqual(response.status_code, 200, response.text)
+        listing = self.api.list_categories()["categories"]
+        self.assertEqual([c["id"] for c in listing], ["alpha", "beta"])
+        self.assertEqual([c["title"] for c in listing], ["Alpha", "Alpha"])
+        self.assertEqual(self.api._read_index()["mine"]["category"], "beta")
+
+    def test_reorder_persists_in_the_given_order_and_survives_a_restart(self):
+        for cid, title in (("a", "A"), ("b", "B"), ("c", "C")):
+            self._mkcat(cid, title)
+        response = self._client().put("/categories/order", json={"ids": ["c", "a", "b"]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"ok": True, "ids": ["c", "a", "b"]})
+
+        pairs, base = self._orders()
+        self.assertEqual(pairs, [("c", base), ("a", base + 1), ("b", base + 2)])
+        # A fresh module instance over the same HOME is the backend restart.
+        reloaded = load_api(self.home)
+        listing = reloaded.list_categories()
+        self.assertEqual([c["id"] for c in listing["categories"]], ["c", "a", "b"])
+        self.assertEqual(
+            [c["order"] for c in listing["categories"]], [base, base + 1, base + 2]
+        )
+
+    def test_reorder_refuses_a_partial_list_and_names_the_missing_ids(self):
+        for cid in ("a", "b", "c"):
+            self._mkcat(cid, cid.upper())
+        before, _ = self._orders()
+        response = self._client().put("/categories/order", json={"ids": ["a", "b"]})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("c", response.json()["detail"])
+        self.assertEqual(self._orders()[0], before, "a refused reorder must change nothing")
+
+    def test_reorder_refuses_unknown_duplicate_and_builtin_ids(self):
+        for cid in ("a", "b"):
+            self._mkcat(cid, cid.upper())
+        before, _ = self._orders()
+        for ids, named in (
+            (["a", "ghost"], "ghost"),
+            (["a", "a", "b"], "a"),
+        ):
+            response = self._client().put("/categories/order", json={"ids": ids})
+            self.assertEqual(response.status_code, 400, (ids, response.text))
+            self.assertIn(named, response.json()["detail"], ids)
+            self.assertEqual(self._orders()[0], before, ids)
+        # A built-in in the list is a FORBIDDEN target, not a malformed list, and
+        # the acceptance line groups it with rename and delete: 409 for all three.
+        response = self._client().put("/categories/order", json={"ids": ["teal", "a", "b"]})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("teal", response.json()["detail"])
+        self.assertEqual(self._orders()[0], before)
+
+    def test_a_legacy_over_long_id_stays_addressable(self):
+        """Capping `_slugify` must not orphan an id minted before the cap existed.
+
+        A store written by an older build can hold a 67-character id. The route
+        resolves an EXACT hit first and only then slugifies, so rename and delete
+        still reach it; without that, the record would exist and no route could
+        address it — a silent data-retention bug dressed as a validation fix.
+        """
+        long_id = "legacy-" + "x" * 60
+        self.assertGreater(len(long_id), self.api.MAX_SKIN_NAME_CHARS)
+        self.api._write_categories([{"id": long_id, "title": "Legacy Shelf", "order": 12}])
+        self.assertNotEqual(self.api._slugify_id(long_id), long_id, "the cap must bite")
+
+        renamed = self._client().patch(
+            f"/categories/{long_id}", json={"title": "Renamed Shelf"}
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["id"], long_id)
+        self.assertEqual(self.api._read_categories()[0]["title"], "Renamed Shelf")
+
+        removed = self._client().delete(f"/categories/{long_id}")
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(self.api._read_categories(), [])
+
+    def test_a_long_title_mints_an_id_within_the_cap(self):
+        created = self.api.create_category(
+            self.api.CategoryCreateRequest(title="A very long title " * 20)
+        )
+        self.assertLessEqual(len(created["id"]), self.api.MAX_SKIN_NAME_CHARS)
+        self.assertNotEqual(created["id"][-1:], "-", "a truncated id must not end in a hyphen")
+
+    def test_create_from_a_title_only_slugifies_and_a_colliding_slug_is_409(self):
+        created = self._mkcat("", "Neon Nights")
+        self.assertEqual(created["id"], "neon-nights")
+        response = self._client().post("/categories", json={"title": "neon  nights"})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("neon-nights", response.json()["detail"])
+        self.assertEqual(self.api.list_categories()["count"], 1)
+
+    def test_delete_then_create_leaves_no_shared_order_and_a_truthful_display(self):
+        for i in range(3):
+            self._mkcat(f"cat-{i}", f"Cat {i}")
+        self.api.delete_category("cat-1")
+        created = self.api.create_category(self.api.CategoryCreateRequest(title="Cat 3"))
+        self.assertEqual(created["id"], "cat-3")
+
+        records = self.api._read_categories()
+        pairs, base = self._orders()
+        self.assertEqual([cid for cid, _ in pairs], ["cat-0", "cat-2", "cat-3"])
+        self.assertEqual([order for _, order in pairs], [base, base + 1, base + 2])
+        self.assertEqual(len({order for _, order in pairs}), len(pairs))
+        self.assertEqual(
+            [c["id"] for c in self.api._sorted_categories(records)],
+            [c["id"] for c in records],
+            "display order must equal the saved order",
+        )
+
+    def test_builtin_ids_refuse_a_rename_with_409(self):
+        response = self._client().patch("/categories/teal", json={"title": "Cool"})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("teal", response.json()["detail"])
+        self.assertEqual(self.api.list_categories()["count"], 0)
+
+
 class CategoryAssignmentTests(EditorTestCase):
     """E4 — the per-skin category assignment on PUT /skins/{name}."""
 
@@ -1939,15 +2153,48 @@ class CategoryImportTests(PackTestCase):
         listing = self.api.list_categories()
         self.assertEqual(listing["count"], 1, "a re-import must not duplicate a category")
 
-    def test_a_retitled_category_updates_in_place(self):
+    def test_a_differing_bundle_title_is_a_conflict_and_keeps_the_users_title(self):
         bundle = self._bundle_with_cats([{"id": "noir", "title": "Noir"}])
         self.api.import_pack(self.api.PackImportRequest(**bundle))
-        bundle2 = self._bundle_with_cats([{"id": "noir", "title": "Noir Deluxe"}], skins=[self._entry("second")])
+        renamed = self._client().patch("/categories/noir", json={"title": "My Noir"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+
+        bundle2 = self._bundle_with_cats(
+            [{"id": "noir", "title": "Noir"}], skins=[self._entry("second")]
+        )
         result = self.api.import_pack(self.api.PackImportRequest(**bundle2))
-        self.assertIn("noir", result["categories"])
+
+        self.assertEqual(
+            result["category_conflicts"],
+            [{"id": "noir", "kept": "My Noir", "offered": "Noir"}],
+        )
+        self.assertNotIn("noir", result["categories"], "a kept title is not a change")
         listing = self.api.list_categories()
         self.assertEqual(listing["count"], 1)
-        self.assertEqual(listing["categories"][0]["title"], "Noir Deluxe")
+        self.assertEqual(listing["categories"][0]["title"], "My Noir")
+
+    def test_the_same_conflicting_id_twice_is_reported_once(self):
+        self.api.create_category(self.api.CategoryCreateRequest(id="noir", title="My Noir"))
+        bundle = self._bundle_with_cats(
+            [
+                {"id": "noir", "title": "Noir"},
+                {"id": "noir", "title": "Noir Again"},
+            ]
+        )
+        result = self.api.import_pack(self.api.PackImportRequest(**bundle))
+        self.assertEqual(len(result["category_conflicts"]), 1)
+        self.assertEqual(result["category_conflicts"][0]["kept"], "My Noir")
+        self.assertEqual(self.api.list_categories()["categories"][0]["title"], "My Noir")
+
+    def test_dry_run_also_reports_a_title_conflict(self):
+        self.api.create_category(self.api.CategoryCreateRequest(id="noir", title="My Noir"))
+        bundle = self._bundle_with_cats([{"id": "noir", "title": "Noir"}])
+        preview = self.api.import_pack(self.api.PackImportRequest(**bundle, dryRun=True))
+        self.assertEqual(
+            preview["category_conflicts"],
+            [{"id": "noir", "kept": "My Noir", "offered": "Noir"}],
+        )
+        self.assertEqual(self.api.list_categories()["categories"][0]["title"], "My Noir")
 
     def test_dry_run_does_not_write_categories(self):
         bundle = self._bundle_with_cats([{"id": "noir", "title": "Noir"}])
@@ -2237,6 +2484,65 @@ class CrossInstanceLockTests(unittest.TestCase):
             self.assertTrue((self.home / "skins" / f"{name}.yaml").is_file(), name)
 
 
+    def test_two_module_instances_cannot_lose_a_category_record(self):
+        """The same defect one file over: categories.json is also a read-modify-write.
+
+        Two modules, two thread locks, ONE categories file. Without the byte lock
+        each writer reads the same empty list and the second write drops the
+        first record -- the user's category simply vanishes.
+        """
+        self.assertIsNot(
+            self.a._CATEGORIES_LOCK, self.b._CATEGORIES_LOCK, "the finding: per-instance locks"
+        )
+        a_read = threading.Event()
+        b_read = threading.Event()
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, str] = {}
+        errors: list[str] = []
+
+        def run(module, key, mine, theirs):
+            original = module._read_categories_for_update
+
+            def paused_read():
+                categories = original()
+                mine.set()
+                theirs.wait(2.0)
+                return categories
+
+            module._read_categories_for_update = paused_read
+            try:
+                barrier.wait(10)
+                module.create_category(module.CategoryCreateRequest(id="race", title="Race"))
+                outcomes[key] = "created"
+            except BaseException as exc:  # noqa: BLE001 - one refusal is the point
+                if getattr(exc, "status_code", None) == 409:
+                    outcomes[key] = "refused"
+                else:
+                    errors.append(f"{key}: {exc!r}")
+            finally:
+                module._read_categories_for_update = original
+
+        threads = [
+            threading.Thread(target=run, args=(self.a, "a", a_read, b_read)),
+            threading.Thread(target=run, args=(self.b, "b", b_read, a_read)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+
+        self.assertFalse([t for t in threads if t.is_alive()], "a writer deadlocked")
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            sorted(outcomes.values()),
+            ["created", "refused"],
+            f"exactly one writer must win: {outcomes}",
+        )
+        records = self.a._read_categories()
+        self.assertEqual([r["id"] for r in records], ["race"])
+        self.assertEqual(records[0]["order"], len(self.a.BUILTIN_CATEGORY_IDS))
+
+
 class SidecarSweepTests(BackendTestCase):
     """R2-04: deleting a skin must leave no trace of its name in a side store."""
 
@@ -2265,7 +2571,7 @@ class SidecarSweepTests(BackendTestCase):
         self.assertTrue(result["ok"])
         pack_path = api._pack_path("bundle")
         self.assertTrue(pack_path.is_file(), "an emptied pack stays: it is the user's to remove")
-        self.assertEqual(json.loads(pack_path.read_text(encoding="utf-8"))["members"], [])
+        self.assertEqual(read_json_file(pack_path)["members"], [])
         self.assertNotIn("alpha", api._read_overrides())
         for name in (
             "alpha-light", "alpha-dark", "alpha-custom",

@@ -459,7 +459,7 @@ def _trash_dir() -> Path:
     return d
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 logger = logging.getLogger(__name__)
 
@@ -491,17 +491,20 @@ def _unlock_one_byte(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _acquire_index_file_lock() -> int:
-    """Open the lock file beside the index and wait, bounded, for one byte lock.
+def _acquire_file_lock(lock_path: Path) -> int:
+    """Open one lock file and wait, bounded, for a single byte lock.
 
     The wait is short on purpose: a lock held by a dead process is released by
     the OS when its handle closes, and a live one is not worth hanging a request.
     A timeout is a retryable refusal, never a 500 carrying a filesystem path.
+
+    Takes the path so EVERY store file can share one discipline: the index and
+    the categories file are both whole-file read-modify-writes, and a thread
+    lock alone lets two module objects interleave them.
     """
-    path = _index_path().with_name(_INDEX_LOCK_FILENAME)
     retry = "the skin store is busy; retry in a moment"
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
         raise HTTPException(503, _safe_error(exc, retry)) from exc
     deadline = time.monotonic() + _INDEX_LOCK_WAIT_SECONDS
@@ -534,7 +537,7 @@ def _index_lock():
     file lock is taken only by mutating routes; read-only views never call this.
     """
     with _INDEX_LOCK:
-        fd = _acquire_index_file_lock()
+        fd = _acquire_file_lock(_index_path().with_name(_INDEX_LOCK_FILENAME))
         try:
             yield
         finally:
@@ -1717,6 +1720,7 @@ def _write_overrides(overrides: dict[str, Any]) -> None:
 
 
 _CATEGORIES_FILENAME = "categories.json"
+_CATEGORIES_LOCK_FILENAME = "chroma-categories.lock"  # beside it, across instances
 
 # Same discipline as the index and the overrides: this file is USER DATA. A write
 # derived from a failed read is the exact data-loss defect 8a06221 closed. Reads
@@ -1752,6 +1756,24 @@ def _read_categories() -> list[dict[str, Any]]:
     if not isinstance(cats, list):
         return []
     return [c for c in cats if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()]
+
+
+@contextlib.contextmanager
+def _categories_lock():
+    """The single guard for every categories.json mutation: threads AND instances.
+
+    The same two-level discipline as `_index_lock`, for the same defect: a
+    threading lock orders threads inside one module object, but two module
+    objects (a desktop reload, a second process) can still interleave a
+    read-modify-write of this file and lose a record. The file lock is taken
+    only by writers; GET /categories stays lenient and lock-free.
+    """
+    with _CATEGORIES_LOCK:
+        fd = _acquire_file_lock(_categories_path().with_name(_CATEGORIES_LOCK_FILENAME))
+        try:
+            yield
+        finally:
+            _release_index_file_lock(fd)
 
 
 def _read_categories_for_update() -> list[dict[str, Any]]:
@@ -1824,6 +1846,66 @@ def _sorted_categories(categories: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 def _known_category_ids(categories: list[dict[str, Any]]) -> set[str]:
     return {str(c.get("id")) for c in categories if isinstance(c.get("id"), str)}
+
+
+def _resolve_category_id(raw_id: str, known: set[str]) -> str:
+    """Resolve a path id to the id actually stored: exact match first, then slug.
+
+    Ids minted before `_slugify` was capped can be longer than it now returns, so
+    an exact hit must win. Shortening the rule without this would orphan every
+    long id already in a user's store — the record would still be there and no
+    route could reach it.
+    """
+    if raw_id in known:
+        return raw_id
+    return _slugify(raw_id)
+
+
+def _assign_dense_category_order(
+    categories: list[dict[str, Any]], ordered_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """The ONE writer of category `order`: rewrite it densely in display order.
+
+    `ordered_ids` pins a complete display order (PUT /categories/order) and must
+    name every record exactly once. Without it the current display order from
+    `_sorted_categories` is preserved. Create, delete, reorder and pack import
+    all go through here, so a gap left by a delete cannot make two records share
+    an `order` and let the sort tie-break arbitrarily.
+    """
+    if ordered_ids is None:
+        ordered = _sorted_categories(categories)
+    else:
+        by_id = {str(c.get("id")): c for c in categories if isinstance(c.get("id"), str)}
+        ordered = [by_id[cid] for cid in ordered_ids]
+        ordered.extend(c for c in categories if not isinstance(c.get("id"), str))
+    base = len(BUILTIN_CATEGORY_IDS)
+    for index, record in enumerate(ordered):
+        record["order"] = base + index
+    return ordered
+
+
+def _category_title_conflicts(
+    bundle_cats: list[dict[str, str]], categories: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Titles a bundle offers for ids the user already has under another title.
+
+    Preview and confirm use the same rule: report each id ONCE, with the title
+    kept and the title offered. The local record is never edited here.
+    """
+    titles = {
+        str(c.get("id")): str(c.get("title") or c.get("id"))
+        for c in categories
+        if isinstance(c.get("id"), str)
+    }
+    conflicts: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for cat in bundle_cats:
+        cid = cat["id"]
+        kept = titles.get(cid)
+        if cid not in seen and kept is not None and kept != cat["title"]:
+            conflicts.append({"id": cid, "kept": kept, "offered": cat["title"]})
+            seen.add(cid)
+    return conflicts
 
 
 def _unscalar(value: str) -> str:
@@ -2555,6 +2637,96 @@ class CategoryCreateRequest(BaseModel):
     title: str = ""
 
 
+class CategoryRenameRequest(BaseModel):
+    """A display-title change only. The id is immutable: every skin's assignment
+    keys on it, so rewriting it would orphan those skins."""
+
+    model_config = ConfigDict(extra="allow")  # refused by name in the route, as 400
+    title: str = ""
+
+
+class CategoryOrderRequest(BaseModel):
+    """The COMPLETE ordered list of user category ids — not a partial patch."""
+
+    ids: list[str] = []
+
+
+@router.patch("/categories/{cat_id}")
+def rename_category(cat_id: str, req: CategoryRenameRequest) -> dict[str, Any]:
+    """Change a user category's title and nothing else.
+
+    The path id is slugified like the rest of this file, but the stored id is
+    NEVER rewritten: it is the key every skin's assignment holds. Two categories
+    may share a display title, so a title that slugifies to another category's
+    id is fine — only ids collide, and ids are untouched here.
+    """
+    extra = req.model_extra or {}
+    if extra:
+        keys = ", ".join(sorted(str(key) for key in extra))
+        raise HTTPException(400, f"only 'title' can be renamed; unknown field(s): {keys}")
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(400, "a category needs a non-empty title")
+    raw = (cat_id or "").strip()
+    if raw in BUILTIN_CATEGORY_IDS or _slugify(raw) in BUILTIN_CATEGORY_IDS:
+        raise HTTPException(409, f"'{_slugify(raw)}' is a built-in category and cannot be renamed")
+
+    with _categories_lock():
+        try:
+            categories = _read_categories_for_update()
+        except IndexUnreadableError as exc:
+            raise _category_error(exc) from exc
+        key = _resolve_category_id(raw, _known_category_ids(categories))
+        if key not in _known_category_ids(categories):
+            raise HTTPException(404, f"'{key}' is not a category Chroma manages")
+        for record in categories:
+            if str(record.get("id")) == key:
+                record["title"] = title
+                break
+        _write_categories_or_500(categories)
+
+    logger.info("renamed category %s", key)
+    return {"ok": True, "id": key, "title": title}
+
+
+@router.put("/categories/order")
+def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
+    """Rewrite `order` densely for EVERY user category, in the given order.
+
+    A partial list is refused, never appended: PUT replaces the whole order and
+    silently keeping unlisted records would put two of them on the same shelf.
+    """
+    ids = [_slugify(value) for value in req.ids]
+    if not ids:
+        raise HTTPException(400, "'ids' must name every user category")
+    for cid in ids:
+        if not cid:
+            raise HTTPException(400, "every entry in 'ids' must be a category id")
+        if cid in BUILTIN_CATEGORY_IDS:
+            raise HTTPException(409, f"'{cid}' is a built-in category and cannot be reordered")
+    if len(ids) != len(set(ids)):
+        duplicate = next(cid for cid in ids if ids.count(cid) > 1)
+        raise HTTPException(400, f"'{duplicate}' appears more than once in 'ids'")
+
+    with _categories_lock():
+        try:
+            categories = _read_categories_for_update()
+        except IndexUnreadableError as exc:
+            raise _category_error(exc) from exc
+        known = _known_category_ids(categories)
+        given = set(ids)
+        unknown = sorted(given - known)
+        if unknown:
+            raise HTTPException(400, f"unknown category id(s) in 'ids': {', '.join(unknown)}")
+        missing = sorted(known - given)
+        if missing:
+            raise HTTPException(400, f"'ids' is missing category id(s): {', '.join(missing)}")
+        _write_categories_or_500(_assign_dense_category_order(categories, ids))
+
+    logger.info("reordered %d user categories", len(ids))
+    return {"ok": True, "ids": ids}
+
+
 @router.get("/categories")
 def list_categories() -> dict[str, Any]:
     """The user's OWN categories — the twelve built-ins are the pane's to render.
@@ -2585,7 +2757,7 @@ def create_category(req: CategoryCreateRequest) -> dict[str, Any]:
         raise HTTPException(400, "a category needs a title")
 
     raw_id = (req.id or "").strip()
-    cat_id = _slugify(raw_id) if raw_id else _slugify(title)
+    cat_id = _slugify_id(raw_id) if raw_id else _slugify_id(title)
     if not cat_id or _is_unsafe_name(cat_id):
         raise HTTPException(
             400,
@@ -2595,16 +2767,19 @@ def create_category(req: CategoryCreateRequest) -> dict[str, Any]:
     if cat_id in BUILTIN_CATEGORY_IDS:
         raise HTTPException(409, f"'{cat_id}' is a built-in category")
 
-    with _CATEGORIES_LOCK:
+    with _categories_lock():
         try:
             categories = _read_categories_for_update()
         except IndexUnreadableError as exc:
             raise _category_error(exc) from exc
         if cat_id in _known_category_ids(categories):
             raise HTTPException(409, f"'{cat_id}' already exists")
-        order = len(BUILTIN_CATEGORY_IDS) + len(categories)
-        categories.append({"id": cat_id, "title": title, "order": order})
-        _write_categories_or_500(categories)
+        # The record lands at the end; the ONE owner then reassigns every order
+        # densely, so a gap left by an earlier delete cannot produce a collision.
+        categories.append({"id": cat_id, "title": title})
+        ordered = _assign_dense_category_order(categories)
+        _write_categories_or_500(ordered)
+        order = next(c["order"] for c in ordered if c.get("id") == cat_id)
 
     logger.info("created category %s", cat_id)
     return {"ok": True, "id": cat_id, "title": title, "order": order}
@@ -2618,19 +2793,22 @@ def delete_category(cat_id: str) -> dict[str, Any]:
     No skin file and no index entry is touched — the skins that pointed at this
     category keep their colours and simply fall back to their measured shelf in the
     pane. That is why this route needs no rollback path."""
-    key = _slugify(cat_id)
-    if key in BUILTIN_CATEGORY_IDS:
-        raise HTTPException(409, f"'{key}' is a built-in category and cannot be deleted")
+    raw = (cat_id or "").strip()
+    if raw in BUILTIN_CATEGORY_IDS or _slugify(raw) in BUILTIN_CATEGORY_IDS:
+        raise HTTPException(409, f"'{_slugify(raw)}' is a built-in category and cannot be deleted")
 
-    with _CATEGORIES_LOCK:
+    with _categories_lock():
         try:
             categories = _read_categories_for_update()
         except IndexUnreadableError as exc:
             raise _category_error(exc) from exc
+        key = _resolve_category_id(raw, _known_category_ids(categories))
         kept = [c for c in categories if str(c.get("id")) != key]
         if len(kept) == len(categories):
             raise HTTPException(404, f"'{key}' is not a category Chroma manages")
-        _write_categories_or_500(kept)
+        # Same owner as create and reorder: close the gap, never leave two
+        # records on one order. Still sidecar-only; no skin or index write.
+        _write_categories_or_500(_assign_dense_category_order(kept))
 
     logger.info("deleted category %s", key)
     return {"ok": True, "id": key, "removed": True}
@@ -2948,8 +3126,28 @@ def _pack_path(slug: str) -> Path:
 
 
 def _slugify(value: str) -> str:
-    """Turn a human pack name into a slug suitable for a filename."""
+    """Turn a human name into a slug: lower-case, hyphens, nothing else.
+
+    Deliberately UNBOUNDED. This is the normaliser every lookup uses, and a name
+    that was stored before a cap existed must still normalise to itself so a route
+    can address it. The cap belongs to the two callers that MINT something new:
+    `_slugify_id` below for ids, and the pack routes, which refuse an overlong
+    name outright rather than silently shortening what the user typed.
+    """
     return re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
+
+
+def _slugify_id(value: str) -> str:
+    """Mint a NEW id from a human title, capped at the name limit.
+
+    A 300-character title used to mint a 300-character id, which then travelled
+    into every category reference, every pack slug and every pane label. The cut
+    happens after the alphabet substitution and strips the hyphen it can leave,
+    so the id still passes `_is_unsafe_name`. Two different long titles may
+    collide; that is the create route's 409 to report, not a reason to keep an
+    unbounded id. Nothing that already exists is ever rewritten by this.
+    """
+    return _slugify(value)[:MAX_SKIN_NAME_CHARS].strip("-")
 
 
 def _skin_palettes(path: Path) -> tuple[dict[str, str], dict[str, str]]:
@@ -3370,39 +3568,48 @@ def _bundle_category_records(req: PackImportRequest) -> list[dict[str, str]]:
     return records
 
 
-def _import_bundle_categories(bundle_cats: list[dict[str, str]], changes: list[str]) -> None:
-    """Create or retitle the bundle's categories, in ONE locked read-modify-write.
+def _import_bundle_categories(
+    bundle_cats: list[dict[str, str]],
+    changes: list[str],
+    conflicts: list[dict[str, str]],
+) -> None:
+    """Create the bundle's categories in ONE locked read-modify-write.
 
     Called INSIDE the pack-import transaction, before the skins are written, so a
     later failure unwinds these bytes with `_restore_categories`. Idempotent: an id
-    already present with the same title is a no-op; a different title updates it. An
-    id colliding with a built-in never reaches here — the validator refuses it. The
-    file is not touched when the merged store is unchanged."""
+    already present with the same title is a no-op. A DIFFERENT title for an id
+    the user already has is a conflict and is left alone — the pane may have
+    renamed it, and an import must never undo the user's wording. Conflicts are
+    appended once per id for the import response. A built-in id never reaches
+    here — the validator refuses it. The file is untouched when nothing is added.
+    """
     if not bundle_cats:
         return
-    with _CATEGORIES_LOCK:
+    with _categories_lock():
         try:
             categories = _read_categories_for_update()
         except IndexUnreadableError as exc:
             raise _category_error(exc) from exc
+        conflicts.extend(_category_title_conflicts(bundle_cats, categories))
         known = _known_category_ids(categories)
-        dirty = False
+        added: list[str] = []
         for cat in bundle_cats:
-            cid, ctitle = cat["id"], cat["title"]
+            cid = cat["id"]
             if cid in known:
-                for record in categories:
-                    if str(record.get("id")) == cid and (record.get("title") or cid) != ctitle:
-                        record["title"] = ctitle
-                        dirty = True
-                        changes.append(cid)
                 continue
-            order = len(BUILTIN_CATEGORY_IDS) + len(categories)
-            categories.append({"id": cid, "title": ctitle, "order": order})
+            # No order here: the ONE owner assigns it after the whole merge.
+            categories.append({"id": cid, "title": cat["title"]})
             known.add(cid)
-            dirty = True
+            added.append(cid)
             changes.append(cid)
-        if dirty:
-            _write_categories_or_500(categories)
+        if added:
+            existing = [
+                str(c.get("id"))
+                for c in _sorted_categories(categories)
+                if str(c.get("id")) not in added
+            ]
+            ordered = _assign_dense_category_order(categories, existing + added)
+            _write_categories_or_500(ordered)
 
 
 def _restore_categories(original_text: str | None) -> None:
@@ -3488,12 +3695,14 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
             }
             for cat in bundle_cats
         ]
+        title_conflicts = _category_title_conflicts(bundle_cats, _read_categories())
         return {
             "ok": True,
             "dryRun": True,
             "pack": pack_slug,
             "skins": entries,
             "categories": cat_plan,
+            "category_conflicts": title_conflicts,
         }
 
     # ---- confirm: one transaction against the index -----------------------
@@ -3519,10 +3728,11 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
         cats_path = _categories_path()
         original_categories = cats_path.read_text(encoding="utf-8") if cats_path.is_file() else None
         category_changes: list[str] = []
+        category_conflicts: list[dict[str, str]] = []
         try:
             # Categories are created first so the skins' records reference an id that
             # already exists. A failure below unwinds this too, in the same rollback.
-            _import_bundle_categories(bundle_cats, category_changes)
+            _import_bundle_categories(bundle_cats, category_changes, category_conflicts)
             for skin in parsed:
                 target = skins_dir / f"{skin['name']}.yaml"
                 if target.exists():
@@ -3633,6 +3843,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
         "imported": imported,
         "skipped": skipped,
         "categories": category_changes,
+        "category_conflicts": category_conflicts,
     }
 
 

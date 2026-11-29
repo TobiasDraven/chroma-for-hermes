@@ -92,3 +92,46 @@ Verified by me, not taken from the lane's report:
   result and gains one sentence saying the command form is current while the 2.6.0 run was taken at
   the root; `DECISIONS.md` §11 is marked superseded with the date and the reason. That is the right
   shape for a record.
+
+## CI run 46210956926 on `794c531` — FAILED, and the two causes were real
+
+Truth: seven local commits went up and CI went red on five of seven jobs. Both failures are mine
+and both are being fixed in code, not pinned.
+
+**1. `test` (all three OSes) — `starlette.testclient requires the httpx2 package`, 2 failed.**
+CI pins `fastapi==0.133.1` but fastapi only asks for `starlette>=0.40.0`, so starlette floated to
+1.10.0, whose `TestClient` imports a package named `httpx2`. My two new route tests use `TestClient`
+and passed locally because this box happens to have starlette 1.3.1 + httpx 0.28.1 from another
+project. That is a green that lies: the test dependency was never declared.
+Fix (proven, not guessed): `ci.yml` now pins `starlette==1.3.1` and installs `httpx==0.28.1`, and
+both previously-failing tests pass in a clean venv built from exactly those pins.
+
+**2. `rigour` — one NEW finding: `promise-safety | high | tests/test_plugin_api.py:2277`.**
+`json.loads()` on a file the test just wrote, with no `try/except`. My own new code, so it gets a
+real fix (a named failure on `JSONDecodeError`), never a pin entry. **Deferred until lane S3-A
+stops** — it is editing that same file.
+
+**Corollary recorded for the next hand:** the rigour pin is a whole-tree comparison, so a fix batch
+THAT ADDS FILES OR LINES can turn CI red without touching a gate. Re-derive the pin from a clean
+worktree before every release, and treat a new finding in your own new code as a bug to fix.
+
+**And the trap in wait:** `R5-ux-messages.md` is 464 lines and a pinned `file-size` finding fires at
+500. Anyone who appends 37 lines to that file turns CI red with no code change at all.
+
+## Test infrastructure — what the plan asked for, and what exists
+
+| Deliverable | State |
+|---|---|
+| Coverage measurement in CI, as a report | **to do** (deliberately last: a number nobody reads yet) |
+| Property tests for the palette and name allocators | **`e616460`** — 225 cases, seeded, 4 strict xfails |
+| Concurrency test through the real module | **`794c531`** — two module objects, forced interleave |
+| Load test at 300 skins | **`e616460`** — 50/150 ratio, plus a write-touches-one-file proof |
+| Category lifecycle tests | riding with lane S3-A (backend half) |
+| Contrast for every shipped skin and pack | **already exists** in CI; worst painted pair 4.5002:1 |
+
+Two findings the property lane raised that are NOT yet fixed, both queued behind S3-A:
+**`_slugify` never truncates** (a 300-char title mints a 300-char id; carried as a strict xfail so it
+cannot be forgotten), and two readings of `_free_slug`/`_free_duplicate_name` as stateful allocators
+when they are pure proposals — an invariant I wrote into the brief that the code cannot satisfy by
+design. The second is my brief's error, recorded as an xfail with the reason rather than quietly
+deleted.
