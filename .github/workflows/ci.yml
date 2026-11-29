@@ -63,7 +63,9 @@ jobs:
         # failed on all three runners. httpx is the test client's own need, not
         # the plugin's, and it is declared here so a fresh clone can run the
         # same suites a maintainer runs. Both were proven in a clean venv.
-        run: pip install fastapi==0.133.1 starlette==1.3.1 PyYAML==6.0.3 pytest==9.1.1 httpx==0.28.1
+        # coverage is pinned on this same line for the same reason: the report
+        # below is a report, not a gate, but it must still be reproducible.
+        run: pip install fastapi==0.133.1 starlette==1.3.1 PyYAML==6.0.3 pytest==9.1.1 httpx==0.28.1 coverage==7.17.5
       # check-packs.py imports PyYAML at module scope, so it runs after the
       # interpreter and its dependency exist. The data contract is a gate: a
       # skin that loses a palette, a pack that loses every member, or a
@@ -79,8 +81,30 @@ jobs:
       # `tests/test_skin_contract.py` imports pytest at module scope: CI could
       # neither run it nor install its runner, so 2.7.0's central guarantee was
       # green locally and unenforced on every push.
-      - name: Python suites
-        run: python -m pytest tests/ -q
+      # Coverage rides on the SAME run as the gate rather than a second pass: the
+      # number then comes from the run that passed or failed, not a rerun of it,
+      # and CI does not pay for the suite twice. It is a REPORT, not a gate --
+      # no --cov-fail-under, because an untuned threshold reds CI for no reason
+      # and gets deleted. --include matches by FILENAME: the suites load
+      # plugin_api.py with importlib under synthetic module names, so a module
+      # path collects nothing, and the leading star absorbs each OS's own
+      # absolute prefix.
+      - name: Python suites, with a coverage report
+        # Windows runners default to PowerShell; bash keeps this one script
+        # identical on Linux, macOS and Windows.
+        shell: bash
+        run: |
+          export COVERAGE_FILE="${RUNNER_TEMP}/.coverage"
+          python -m coverage run \
+            --include='*/chroma/dashboard/plugin_api.py' \
+            -m pytest tests/ -q
+          {
+            echo '### Coverage: chroma/dashboard/plugin_api.py'
+            echo
+            echo 'Report only (no threshold).'
+            echo
+            python -m coverage report --format=markdown
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-is-current:
     # chroma/desktop/plugin.js is committed because the installer loads it, so a
