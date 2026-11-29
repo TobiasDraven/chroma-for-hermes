@@ -2412,7 +2412,7 @@ function packDeleteNotice(pack, withSkins) {
     withSkins: !!withSkins,
     title: withSkins ? 'Delete the ' + name + ' record AND its skins?' : 'Delete the ' + name + ' record?',
     message: withSkins
-      ? 'The pack record and every skin it names go to skins/.chroma/_trash/. Chroma has no in-app restore.'
+      ? 'The pack record and every skin it names that Chroma owns and that still exists go to skins/.chroma/_trash/. Chroma has no in-app restore.'
       : 'The pack record is dropped; the skins themselves stay.',
     confirm: withSkins ? 'Delete pack + skins' : 'Delete record'
   }
@@ -2438,6 +2438,17 @@ function overrideFailureNotice(error, action, door) {
   const what = action === 'reset' ? 'Reset' : 'Save'
   const where = door === 'skin' ? 'skin' : 'override'
   if (isMissingRoute(error)) {
+    const rawDetail = error && error.message ? String(error.message) : ''
+    // A 404 also means a scene's authored palette file is absent. No restart
+    // creates that file, so this case gets its own, actionable sentence (R5 F8).
+    if (/has no skin file|not a skin Chroma manages|has no override to reset/i.test(rawDetail)) {
+      return {
+        kind: 'error',
+        title: what + ' did not run',
+        message: 'No authored palette on disk for this scene',
+        detail: 'Chroma has no authored file for this skin. Import or recreate the skin first; restarting Hermes will not create it.'
+      }
+    }
     return {
       kind: 'error',
       title: what + ' did not run',
@@ -4259,7 +4270,12 @@ function contrastReadout(a, b) {
 function ColorField({ id, value, label, onChange }) {
   const [draft, setDraft] = useState(typeof value === 'string' ? value : '')
   const hex = normaliseHex(value)
-  const invalid = draft.trim().length > 0 && !normaliseHex(draft)
+  const rawDraft = draft.trim()
+  const invalid = rawDraft.length > 0 && !normaliseHex(rawDraft)
+  // normaliseHex accepts #rgba and #rrggbbaa but flattens alpha to opaque. Say
+  // so beside the field: the loss is otherwise invisible at the only place the
+  // user could notice it (R5 F10).
+  const alphaDropped = /^#?(?:[0-9a-f]{4}|[0-9a-f]{8})$/i.test(rawDraft)
   const change = raw => {
     setDraft(raw)
     const next = normaliseHex(raw)
@@ -4314,6 +4330,12 @@ function ColorField({ id, value, label, onChange }) {
       // The error border colour is inline, not a utility the host must generate.
       style: invalid ? { borderColor: 'var(--ui-error)' } : undefined
     }),
+    alphaDropped
+      ? jsx('span', {
+          className: 'text-[0.5625rem] text-(--ui-text-tertiary)',
+          children: 'Alpha dropped — saved as ' + normaliseHex(rawDraft)
+        })
+      : null,
     errorId
       ? jsx('span', {
           id: errorId,
@@ -5344,6 +5366,9 @@ const PACK_SECTION_CLASS = 'flex flex-col gap-1 rounded border border-(--ui-stro
  *  actions. A pack that lost members says so — it is never rendered as whole. */
 function PackRow({ pack, busy, onExport, onDelete }) {
   const missing = packMissing(pack)
+  // The chip used to state only the fact; the ready-made notice also names the
+  // way out. Render its advice so the user can act on it (R5 F15).
+  const missingNotice = packMissingNotice(pack)
   const slugName = pack.slug || slug(pack.name) || 'pack'
   return jsxs('div', { className: PACK_ROW_CLASS, 'data-pack': slugName, children: [
     jsxs('div', { key: 'id', className: 'min-w-0', children: [
@@ -5353,12 +5378,16 @@ function PackRow({ pack, busy, onExport, onDelete }) {
     missing.length
       ? jsx('span', {
           key: 'missing',
-          title: 'The pack record names skins whose files are gone: ' + missing.join(', '),
+          title: missingNotice ? (missingNotice.title + ' — ' + missingNotice.message + ' ' + missingNotice.detail)
+            : ('The pack record names skins whose files are gone: ' + missing.join(', ')),
           className: 'shrink-0 rounded px-1 text-[0.5625rem]',
           // Warning colour and its 15% fill are inline, not host utilities.
           style: { color: 'var(--ui-warn)', backgroundColor: 'color-mix(in srgb, var(--ui-warn) 15%, transparent)' },
           children: missing.length + ' missing'
         })
+      : null,
+    missingNotice
+      ? jsx('span', { key: 'missing-advice', className: 'sr-only', children: missingNotice.detail })
       : null,
     jsxs('div', { key: 'actions', className: 'flex shrink-0 items-center gap-1', children: [
       jsx('button', {
@@ -5856,9 +5885,13 @@ function ThemePicker() {
       if (!alive) return
       if (!next) {
         // No backend, or a route that answered nothing useful. The editor has a
-        // documented default pair and works without the schema, so this is not
-        // news and it is not an error. A desktop-only install must never see a
-        // backend complaint for a backend it deliberately did not install.
+        // documented default pair and works without the schema. Say so ONCE as
+        // an info note: a desktop-only install is not a broken backend, but the
+        // ready-made notice should not stay unreachable (R5 F14).
+        if (!schemaNoted.current) {
+          schemaNoted.current = true
+          host.notify(schemaMissingNotice())
+        }
         return
       }
       setSchema(next)
@@ -5981,6 +6014,7 @@ function ThemePicker() {
       // with no manage actions.
       forgetScene(name)
       await refreshOwned()
+      if (!ownedAlive.current) return
       setImportedTick(n => n + 1)
       host.notify({
         kind: 'info',
@@ -6038,6 +6072,7 @@ function ThemePicker() {
       }
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       setImportedTick(n => n + 1)
       host.notify({ kind: 'info', message: 'Renamed to ' + newName })
     } catch (e) {
@@ -6052,6 +6087,7 @@ function ThemePicker() {
     setExporting(true)
     try {
       const payload = await exportOwnedSkins(name)
+      if (!ownedAlive.current) return
       const art = exportArtifact(payload)
       saveTextFile(art.filename, art.text)
       haptic('tap')
@@ -6068,10 +6104,18 @@ function ThemePicker() {
     setExporting(true)
     try {
       const payload = await exportOwnedSkins('')
+      if (!ownedAlive.current) return
       const art = exportArtifact(payload)
       saveTextFile(art.filename, art.text)
       haptic('tap')
-      host.notify({ kind: 'info', message: 'Exported ' + payload.count + ' skins as ' + art.filename })
+      // The backend counts what it wrote under `count` and what it could not read
+      // under `unreadable`. Naming both keeps the toast honest about its scope.
+      const unreadable = payload && Array.isArray(payload.unreadable) ? payload.unreadable : []
+      host.notify({
+        kind: 'info',
+        message: 'Exported ' + payload.count + ' skins as ' + art.filename
+          + (unreadable.length ? ' — ' + unreadable.length + ' unreadable' : '')
+      })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Export failed: ' + (e && e.message ? e.message : e) })
     } finally {
@@ -6211,7 +6255,14 @@ function ThemePicker() {
   }, [revertPreview])
   const startPreview = useCallback(scene => {
     const api = themeApiRef.current
-    if (!api || typeof api.previewTheme !== 'function') return
+    if (!api || typeof api.previewTheme !== 'function') {
+      // The pill was clicked; this Desktop has no host-side preview. Say so
+      // instead of leaving a button that does nothing unexplained.
+      const why = 'Preview is not available in this Desktop'
+      host.notify({ kind: 'info', message: why })
+      setAnnouncement(why)
+      return
+    }
     if (previewTimer.current) clearTimeout(previewTimer.current)
     const previewMode = scene.modeSupport === 'dynamic' ? mode : scene.modeSupport
     try { api.previewTheme(scene.name, previewMode === 'dark' ? 'dark' : 'light') } catch (e) { }
@@ -6242,6 +6293,9 @@ function ThemePicker() {
     setApplying(scene.name)
     try {
       applyScene(scene, nextMode, setActive, desktopTheme)
+    } catch (e) {
+      // A throwing host seam must not leave the pane busy with no explanation.
+      host.notify({ kind: 'error', message: 'Apply failed: ' + (e && e.message ? e.message : e) })
     } finally {
       setApplying(null)
     }
@@ -6274,12 +6328,19 @@ function ThemePicker() {
     // scene) instead of treating that false as a refused mode switch.
     let hostApplied = false
     const markApplied = name => { hostApplied = true; setActive(name) }
+    const reportFailure = e => {
+      setMode(previous)
+      host.notify({ kind: 'error', message: 'Mode switch failed: ' + (e && e.message ? e.message : e) })
+    }
     try {
+      // The second argument IS the rejection handler: applyScene resolves on the
+      // gateway sync, and that promise can reject from a host call outside its own
+      // catch. A rejected sync must roll the toggle back AND say why (R5 F11).
       Promise.resolve(applyScene(scene, next, markApplied, desktopTheme)).then(ok => {
         if (!ok && !hostApplied) setMode(previous)
-      })
+      }, reportFailure)
     } catch (e) {
-      setMode(previous)
+      reportFailure(e)
     }
   }
 
@@ -6519,10 +6580,12 @@ function ThemePicker() {
     setPackBusy(true)
     try {
       const bundle = await requestPackExport(body.name, body.members, body.author)
+      if (!ownedAlive.current) return
       const art = packArtifact(bundle)
       saveTextFile(art.filename, art.text)
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify({ kind: 'success', title: 'Pack exported', message: 'Saved ' + art.filename, detail: body.members.length + ' skin(s) travelled with it.' })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Export failed: ' + (e && e.message ? e.message : e) })
@@ -6543,6 +6606,7 @@ function ThemePicker() {
     setPackBusy(true)
     try {
       const preview = await requestPackImport(parsed.bundle, true)
+      if (!ownedAlive.current) return
       const plan = groupImportPlan(preview)
       setPackBundle(parsed.bundle)
       setPackGroups(plan)
@@ -6568,6 +6632,7 @@ function ThemePicker() {
     try {
       const applied = applyPackChoices(packBundle, packChoices)
       const result = await requestPackImport(applied.bundle, false)
+      if (!ownedAlive.current) return
       haptic('tap')
       // Stage 3: a pack that wanted to retitle a user category is reported ONCE,
       // by both titles. The backend kept the user's title; nothing is overwritten.
@@ -6579,6 +6644,7 @@ function ThemePicker() {
       setPackText('')
       setImportOpen(false)
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify(packImportNotice(result))
       if (changed) host.notify(changed)
     } catch (e) {
@@ -6599,6 +6665,7 @@ function ThemePicker() {
     setPackBusy(true)
     try {
       const bundle = await requestPackExport(name, members, pack.author || '')
+      if (!ownedAlive.current) return
       const art = packArtifact(bundle)
       saveTextFile(art.filename, art.text)
       haptic('tap')
@@ -6620,15 +6687,17 @@ function ThemePicker() {
     setPackBusy(true)
     try {
       const result = await dropPack(slugName, withSkins)
+      if (!ownedAlive.current) return
       const removed = result && Array.isArray(result.removedSkins) ? result.removedSkins.length : 0
       setPackConfirm(null)
       await refreshOwned()
+      if (!ownedAlive.current) return
       haptic('tap')
       host.notify({
         kind: 'info',
         title: 'Pack deleted',
         message: withSkins ? ('Removed ' + slugName + ' and ' + removed + ' skin(s)') : ('Removed the ' + slugName + ' record'),
-        detail: withSkins ? 'The skins moved to skins/.chroma/_trash/. Chroma has no in-app restore.' : 'The skins themselves were left untouched.'
+        detail: withSkins ? 'Only skins Chroma owns that still exist move to skins/.chroma/_trash/; Chroma has no in-app restore.' : 'The skins themselves were left untouched.'
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -6652,9 +6721,11 @@ function ThemePicker() {
     setCategoryBusy(true)
     try {
       const made = await createCategory(title)
+      if (!ownedAlive.current) return
       setCategoryTitle('')
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify({
         kind: 'success',
         title: 'Category created',
@@ -6691,9 +6762,11 @@ function ThemePicker() {
     setCategoryRowError(null)
     try {
       await renameCategory(id, title)
+      if (!ownedAlive.current) return
       setEditingCategoryId(null)
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify({
         kind: 'info',
         title: 'Category renamed',
@@ -6717,6 +6790,7 @@ function ThemePicker() {
     setCategoryBusy(true)
     try {
       const result = await commitCategoryMove(categories, id, direction, setCategories, refreshOwned)
+      if (!ownedAlive.current) return
       if (result.error) {
         host.notify({
           kind: 'error', title: 'Reorder failed',
@@ -6748,9 +6822,11 @@ function ThemePicker() {
     setCategoryBusy(true)
     try {
       await deleteCategory(target.id)
+      if (!ownedAlive.current) return
       setDeletingCategory(null)
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify({
         kind: 'info',
         title: 'Category deleted',
@@ -6770,8 +6846,10 @@ function ThemePicker() {
     setManaging(name)
     try {
       await putSkinCategory(name, category)
+      if (!ownedAlive.current) return
       haptic('tap')
       await refreshOwned()
+      if (!ownedAlive.current) return
       host.notify({
         kind: 'info',
         message: category
@@ -7295,7 +7373,11 @@ function ThemeChip() {
     // repaint whatever theme Desktop happens to hold -- a gateway broadcast can
     // leave it on the single-mode transport skin, and an unresolvable name falls
     // back to the default. The scene is named, so the two cannot drift apart.
-    applyScene(activeSkin, mode === 'light' ? 'dark' : 'light', setActive, desktopTheme)
+    try {
+      applyScene(activeSkin, mode === 'light' ? 'dark' : 'light', setActive, desktopTheme)
+    } catch (e) {
+      host.notify({ kind: 'error', message: 'Apply failed: ' + (e && e.message ? e.message : e) })
+    }
   }
   const activeColors = activeSkin && activeSkin.colors ? activeSkin.colors : null
   const activeLabel = activeSkin?.label || (active ? active.replace(/-/g, ' ') : 'Nous')
