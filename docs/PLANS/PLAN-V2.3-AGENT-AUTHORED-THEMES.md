@@ -260,8 +260,8 @@ a skin must answer to those same limits rather than invent its own.
 
 | Phase | Work | Acceptance |
 |---|---|---|
-| P0 Seams | `chroma_store.py` extracted; a temporary `chroma_ping` tool registered with keywords; `provides_tools` declared; skill registered | `hermes plugins validate --json C:/DEV/hermes-theme-picker/chroma` ok; the tool answers in a live session; a registration test pins the keyword call |
-| P1 Palette | `palette.py` + parity tests against the SDK helpers | Random seeds pass every floor in both modes; parity within tolerance |
+| P0 Seams | `chroma_store.py` extracted; a temporary `chroma_ping` tool registered with keywords; `provides_tools` declared; skill registered | `hermes plugins validate --json C:/DEV/hermes-theme-picker/chroma` ok; the tool answers in a live session; a registration test pins the keyword call. **LANDED `ec4e391`** — 7 paths, validate 16/16, `plugins doctor` registers 1 tool, 7 seam tests; the live model call stays UNVERIFIED until the working copy is installed over 2.11.2 (P4's demo, with a backup and a restore step) |
+| P1 Palette | `palette.py` + parity tests against the SDK helpers | Random seeds pass every floor in both modes; parity within tolerance. **LANDED `c1cc6f2`** — 200 seeds against `color.ts` through a node fixture: worst dL 2.2e-16, dC 6.1e-16, dh 6.8e-13 deg, zero hex mismatches |
 | P2 Store | allocator, ordered write + rollback, `_originals`, sweep | Case/Unicode/core-name/collision cases never 409 and never duplicate a label; first edit writes exactly one snapshot; a second process cannot win the same name |
 | P3 Tools | `chroma_theme`, `chroma_gallery`, skill | Tool tests with a fake ctx: file, index, transports, event, refusal paths; in-place, revert, category suggestion |
 | P4 Delivery | module-scope handler, pending sidecar, ack, badge, Revert | Event applies the right name; pending clears once; a second profile is not repainted; a closed pane still receives; `regenerate.py` run and the built `plugin.js` committed |
