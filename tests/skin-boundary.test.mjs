@@ -58,6 +58,43 @@ test('a malformed entry among valid ones does not white-screen the picker', asyn
   }
 })
 
+test('the skip warning fires once per distinct set of unusable skins, not per refresh', async () => {
+  const notifications = []
+  const announced = { current: '' }
+  // The harness runs effect bodies but gives every hook a fresh value unless we
+  // supply a persistent ref. Keep the announced-signature ref across renders;
+  // useMemo still rebuilds the unusable array on each one, as a refresh does.
+  const { context } = await loadPlugin({
+    host: { notify: n => notifications.push(n) },
+    stubbed: {
+      useEffect: (fn) => { fn() },
+      useRef: (v) => (v === '' ? announced : { current: v })
+    }
+  })
+  const helpers = context.testHelpers
+  const warnings = () => notifications.filter(n => n.kind === 'warning' && /could not be drawn/.test(n.message))
+  const render = () => { digestElement(helpers.ThemePicker({})) }
+
+  render()
+  assert.equal(warnings().length, 0, 'a clean catalogue raises no skip warning')
+
+  helpers.IMPORTED_SKINS.push({ name: null, label: 'Broken', colors: {} })
+  try {
+    render()
+    assert.equal(warnings().length, 1, 'a bad entry is announced once')
+    render()
+    assert.equal(warnings().length, 1, 'the same bad entry on a new array is not re-announced')
+
+    helpers.IMPORTED_SKINS.push({ name: '', label: 'Broken too', colors: {} })
+    render()
+    assert.equal(warnings().length, 2, 'a changed set is announced')
+    render()
+    assert.equal(warnings().length, 2, 'the changed set is not re-announced either')
+  } finally {
+    helpers.IMPORTED_SKINS.length = 0
+  }
+})
+
 test('SkinBoundary shows an honest fallback with a way to carry on, and reports the error', async () => {
   const notifications = []
   const { context } = await loadPlugin({ host: { notify: n => notifications.push(n) } })

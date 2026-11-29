@@ -175,18 +175,28 @@ test('a pack that lost members says so instead of rendering as whole', async () 
 
 // --- E3: import — preview, then write ----------------------------------------
 
-test('the import preview groups new / identical / collides', async () => {
+test('the import preview groups new / identical / collides and seeds each rename', async () => {
   const t = await ctx()
-  const groups = t.groupImportPlan({ plan: [
-    { name: 'ashes', status: 'new' },
-    { name: 'moss', status: 'identical' },
-    { name: 'fern', status: 'collides', to: 'fern-2' },
-    { name: 'weird', status: 'something-else' }
+  // The backend dry run answers {skins: [{name, status, resolved}]} — no `plan`,
+  // no `to`. A colliding skin's free name exists ONLY in `resolved`, so it must
+  // reach both the row and the choice map before the user touches anything.
+  const groups = t.groupImportPlan({ skins: [
+    { name: 'ashes', status: 'new', resolved: 'ashes' },
+    { name: 'moss', status: 'identical', resolved: 'moss' },
+    { name: 'fern', status: 'collides', resolved: 'fern-002' },
+    { name: 'weird', status: 'something-else', resolved: 'weird' }
   ] })
   assert.deepEqual(plain(groups.new.map(r => r.name)), ['ashes', 'weird'], 'an unknown status is treated as new')
   assert.deepEqual(plain(groups.identical.map(r => r.name)), ['moss'])
   assert.deepEqual(plain(groups.collides.map(r => r.name)), ['fern'])
-  assert.equal(groups.collides[0].to, 'fern-2')
+  assert.equal(groups.collides[0].to, 'fern-002')
+  assert.deepEqual(plain(groups.choices), { fern: { action: 'rename', to: 'fern-002' } })
+  assert.deepEqual(Object.keys(plain(groups.choices)), ['fern'], 'identical and new rows stay unseeded')
+
+  const withCollision = bundle()
+  withCollision.skins.push({ name: 'fern', label: 'Fern', light: { background: '#101010' }, dark: { background: '#000000' } })
+  const applied = t.applyPackChoices(withCollision, groups.choices)
+  assert.deepEqual(plain(applied.bundle.skins.map(s => s.name)), ['ashes', 'moss', 'fern-002'], 'an untouched collision confirms the seeded rename')
 
   const summary = t.packImportSummary(groups)
   assert.deepEqual(plain(summary), { total: 4, isNew: 2, identical: 1, collides: 1 })
@@ -206,7 +216,7 @@ test('a rename choice lands in the applied payload; a skip drops the skin', asyn
 })
 
 test('requestPackImport sends dryRun, and the applied notice reports what happened', async () => {
-  const { t, calls } = await withRest(async (path, options) => { calls.push({ path, options }); return { ok: true, applied: [{ name: 'ashes' }], skipped: ['moss'] } })
+  const { t, calls } = await withRest(async (path, options) => { calls.push({ path, options }); return { ok: true, imported: [{ name: 'ashes' }], skipped: ['moss'] } })
   await t.requestPackImport(bundle(), true)
   assert.equal(calls[0].path, 'packs/import')
   assert.equal(calls[0].options.body.dryRun, true, 'the preview is a dry run')
@@ -214,10 +224,15 @@ test('requestPackImport sends dryRun, and the applied notice reports what happen
   assert.equal(calls[1].options.body.dryRun, false, 'confirming is a real write')
 
   const t2 = await ctx()
-  const notice = t2.packImportNotice({ applied: [{ name: 'ashes' }], skipped: ['moss'] })
+  // The confirm route answers {imported, skipped} — not {applied}. A 3-skin
+  // import must say 3, not borrow the skipped count.
+  const notice = t2.packImportNotice({ imported: ['a', 'b', 'c'], skipped: [] })
   assert.equal(notice.kind, 'success')
-  assert.match(notice.message, /1 skin\(s\) written, 1 skipped/)
-  assert.match(notice.detail, /moss/)
+  assert.match(notice.message, /^3 skin\(s\) written$/)
+  assert.match(notice.detail, /Every skin in the bundle is now owned/)
+  const withSkips = t2.packImportNotice({ imported: [{ name: 'ashes' }], skipped: ['moss'] })
+  assert.match(withSkips.message, /^1 skin\(s\) written, 1 skipped$/)
+  assert.match(withSkips.detail, /moss/)
 })
 
 test('a malformed bundle produces a readable error path, never a stack trace', async () => {

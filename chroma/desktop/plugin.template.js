@@ -1123,21 +1123,22 @@ async function fetchTweakcnDocument(url) {
   let response
   try {
     response = await fetch(url, { signal: controller.signal })
+    if (!response.ok) throw new Error(`TweakCN request failed: ${response.status}`)
+    const text = await response.text()
+    if (text.length > MAX_TWEAKCN_BYTES) {
+      throw new Error(`TweakCN response too large: ${text.length} bytes (cap ${MAX_TWEAKCN_BYTES})`)
+    }
+    try {
+      return JSON.parse(text)
+    } catch (e) {
+      throw tweakcnNotJsonError(url, response.status)
+    }
   } catch (e) {
+    // The 15 s covers the body too: headers can arrive before the bytes do.
     if (e && e.name === 'AbortError') throw new Error('TweakCN request timed out after 15s')
     throw e
   } finally {
     clearTimeout(timer)
-  }
-  if (!response.ok) throw new Error(`TweakCN request failed: ${response.status}`)
-  const text = await response.text()
-  if (text.length > MAX_TWEAKCN_BYTES) {
-    throw new Error(`TweakCN response too large: ${text.length} bytes (cap ${MAX_TWEAKCN_BYTES})`)
-  }
-  try {
-    return JSON.parse(text)
-  } catch (e) {
-    throw tweakcnNotJsonError(url, response.status)
   }
 }
 
@@ -1398,10 +1399,13 @@ async function importThemeIntoSkins(name, theme) {
  */
 const OWNED_GATEWAY = new Map()
 
-async function listOwnedSkins() {
+async function listOwnedSkins(alive) {
   if (!_rest) return {}
   const result = await _rest('skins')
   const rows = (result && result.skins) || []
+  // A late answer from a closed pane must not rewrite this shared map: another
+  // surface may be reading it on the apply path right now.
+  if (alive && !alive.current) return {}
   OWNED_GATEWAY.clear()
   const owned = {}
   for (const row of rows) {
@@ -2225,15 +2229,19 @@ function parsePackBundle(text) {
   return { ok: true, bundle: safeMerge(data, { categories: categories }) }
 }
 
-/** PURE: group the backend's dry-run plan by status (§7): a skin that is new,
- *  identical (skipped), or collides with an existing different skin. */
+/** PURE: group the backend's dry-run skins by status (§7): a skin that is new,
+ *  identical (skipped), or collides with an existing different skin. The seed
+ *  matters: applyPackChoices renames only when a choice already exists, so an
+ *  untouched collision must carry the backend's resolved name. */
 function groupImportPlan(preview) {
-  const plan = preview && Array.isArray(preview.plan) ? preview.plan : []
-  const groups = { new: [], identical: [], collides: [] }
-  for (const row of plan) {
+  const skins = preview && Array.isArray(preview.skins) ? preview.skins : []
+  const groups = { new: [], identical: [], collides: [], choices: {} }
+  for (const row of skins) {
     if (!row || typeof row !== 'object' || typeof row.name !== 'string') continue
     const status = (row.status === 'identical' || row.status === 'collides') ? row.status : 'new'
-    groups[status].push({ name: row.name, status: status, to: typeof row.to === 'string' ? row.to : '' })
+    const to = typeof row.resolved === 'string' ? row.resolved : ''
+    groups[status].push({ name: row.name, status: status, to: to })
+    if (status === 'collides' && to) groups.choices[row.name] = { action: 'rename', to: to }
   }
   return groups
 }
@@ -2267,7 +2275,7 @@ function applyPackChoices(bundle, choices) {
 
 /** PURE: the notice an applied import reports. */
 function packImportNotice(applied) {
-  const written = applied && Array.isArray(applied.applied) ? applied.applied : []
+  const written = applied && Array.isArray(applied.imported) ? applied.imported : []
   const skipped = applied && Array.isArray(applied.skipped) ? applied.skipped : []
   return {
     kind: written.length ? 'success' : 'info',
@@ -2285,7 +2293,7 @@ function packDeleteNotice(pack, withSkins) {
     withSkins: !!withSkins,
     title: withSkins ? 'Delete the ' + name + ' record AND its skins?' : 'Delete the ' + name + ' record?',
     message: withSkins
-      ? 'The pack record and every skin it names go to the trash.'
+      ? 'The pack record and every skin it names go to skins/.chroma/_trash/. Chroma has no in-app restore.'
       : 'The pack record is dropped; the skins themselves stay.',
     confirm: withSkins ? 'Delete pack + skins' : 'Delete record'
   }
@@ -5281,7 +5289,7 @@ function PackImportPreview({ groups, choices, onChoice }) {
       jsx('span', { className: 'min-w-0 truncate text-(--ui-text-secondary)', children: r.name }),
       jsx('input', {
         className: 'min-w-0 flex-1 rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-1 py-0.5 font-mono text-[0.625rem]',
-        value: (choices && choices[r.name] && choices[r.name].to) || (r.to || (r.name + '-2')),
+        value: (choices && choices[r.name] && choices[r.name].to) || r.to,
         'aria-label': 'Rename ' + r.name + ' on import',
         onChange: e => onChoice(r.name, { action: 'rename', to: e && e.target ? e.target.value : '' })
       }),
@@ -5495,6 +5503,9 @@ function ThemePicker() {
   // route was absent — the editor keeps its own defaults and says so quietly.
   const [schema, setSchema] = useState(null)
   const schemaNoted = useRef(false)
+  // A refresh can outlive the pane that started it. Its late answers must not
+  // write state on a dead view or repopulate the module-level gateway map.
+  const ownedAlive = useRef(true)
   // E4 — the user's own categories. These are additive records the user creates;
   // they never edit the twelve measured shelves. `categories` is the list the
   // "by theme" lens renders as extra shelves, and the picker assigns a skin's
@@ -5576,10 +5587,14 @@ function ThemePicker() {
   const caps = schemaCaps(schema)
 
   const refreshOwned = useCallback(async () => {
+    if (!ownedAlive.current) return
     setBackendReady(hasGatewayBackend())
     try {
-      setOwned(await listOwnedSkins())
+      const owned = await listOwnedSkins(ownedAlive)
+      if (!ownedAlive.current) return
+      setOwned(owned)
     } catch (e) {
+      if (!ownedAlive.current) return
       // A backend that is not mounted is not worth shouting about, but it IS a
       // real limitation: the manage actions cannot work and an import cannot
       // mint a gateway skin. Track it so the pane can say so rather than hiding
@@ -5592,31 +5607,42 @@ function ThemePicker() {
     // read as "no overrides here" and must not re-flag the whole pane as
     // backend-less: the manage actions still work.
     try {
-      setOverrides(await listOverrides())
+      const overrides = await listOverrides()
+      if (!ownedAlive.current) return
+      setOverrides(overrides)
     } catch (e) {
-      setOverrides({})
+      if (ownedAlive.current) setOverrides({})
     }
     // Packs are the same story as overrides: an older backend answers /skins and
     // not /packs, which means "no packs here", never a backend-less pane.
     try {
-      setPacks(await listPacks())
+      const packs = await listPacks()
+      if (!ownedAlive.current) return
+      setPacks(packs)
     } catch (e) {
-      setPacks([])
+      if (ownedAlive.current) setPacks([])
     }
     // Theme Packs persistence: load enabled pack ids from profile-scoped storage.
+    if (!ownedAlive.current) return
     setEnabledPacks(readEnabledPacks())
     // Categories follow the same lenient read: an older backend answers /skins
     // and not /categories, so a failure means "no user categories here" and the
     // editor still renders the twelve measured shelves. A corrupt store makes a
     // WRITER fail loudly, never a silent reset — see the backend.
     try {
-      setCategories(await listCategories())
+      const categories = await listCategories()
+      if (!ownedAlive.current) return
+      setCategories(categories)
     } catch (e) {
-      setCategories([])
+      if (ownedAlive.current) setCategories([])
     }
   }, [])
 
-  useEffect(() => { refreshOwned() }, [refreshOwned, importedTick])
+  useEffect(() => {
+    ownedAlive.current = true
+    refreshOwned()
+    return () => { ownedAlive.current = false }
+  }, [refreshOwned, importedTick])
 
   const removeSkin = async (name) => {
     if (managing) return
@@ -5652,7 +5678,7 @@ function ThemePicker() {
         kind: 'info',
         message: localOnly
           ? 'Removed local-only import ' + name + ' from this Desktop'
-          : (result && result.deleted ? 'Deleted ' + name + ' (files kept in skins/.chroma/_trash/)' : 'Removed the record for ' + name)
+          : (result && result.deleted ? 'Deleted ' + name + ' (files kept in skins/.chroma/_trash/). Chroma has no in-app restore.' : 'Removed the record for ' + name)
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -5753,15 +5779,19 @@ function ThemePicker() {
 
   const { usable: allSkins, unusable: unusableSkins } = useMemo(() => paneSkinList(owned, live), [live, importedTick, owned])
 
+  const announcedUnusable = useRef('')
   // A stored or backend entry with no usable name cannot be drawn. Say so once
-  // instead of letting one bad entry white-screen the gallery.
+  // per distinct set, not once per refresh: the array is rebuilt on every tick.
   useEffect(() => {
-    if (unusableSkins.length) {
-      host.notify({
-        kind: 'warning',
-        message: unusableSkins.length + ' theme(s) could not be drawn and were skipped'
-      })
-    }
+    if (!unusableSkins.length) return
+    const signature = unusableSkins.length + ':' + unusableSkins
+      .map(s => String(s && s.name)).sort().join(',')
+    if (signature === announcedUnusable.current) return
+    announcedUnusable.current = signature
+    host.notify({
+      kind: 'warning',
+      message: unusableSkins.length + ' theme(s) could not be drawn and were skipped'
+    })
   }, [unusableSkins])
 
   // A synthesized backend card has to be applicable the moment it appears, not
@@ -6198,7 +6228,7 @@ function ThemePicker() {
       const plan = groupImportPlan(preview)
       setPackBundle(parsed.bundle)
       setPackGroups(plan)
-      setPackChoices({})
+      setPackChoices(plan.choices)
       setAnnouncement(plan.collides.length
         ? (plan.collides.length + ' name collision(s): ' + plan.collides.map(r => r.name).join(', ') + '. Rename or skip each before confirming.')
         : ('Ready to import ' + plan.new.length + ' skin(s); ' + plan.identical.length + ' already identical.'))
@@ -6276,7 +6306,7 @@ function ThemePicker() {
         kind: 'info',
         title: 'Pack deleted',
         message: withSkins ? ('Removed ' + slugName + ' and ' + removed + ' skin(s)') : ('Removed the ' + slugName + ' record'),
-        detail: withSkins ? 'The skins moved to skins/.chroma/_trash/.' : 'The skins themselves were left untouched.'
+        detail: withSkins ? 'The skins moved to skins/.chroma/_trash/. Chroma has no in-app restore.' : 'The skins themselves were left untouched.'
       })
     } catch (e) {
       host.notify({ kind: 'error', message: 'Delete failed: ' + (e && e.message ? e.message : e) })
@@ -6531,7 +6561,7 @@ function ThemePicker() {
                     className: 'rounded border border-(--ui-stroke-secondary) px-1.5 py-0.5 text-[0.625rem] disabled:opacity-50',
                     children: exporting ? 'Exporting…' : 'Export all'
                   }),
-                  jsx(Badge, { variant: 'muted', children: `${visibleSkins.length}` })
+                  jsx(Badge, { variant: 'muted', title: 'Skins shown', children: `${visibleSkins.length}` })
                 ]
               })
             ]
