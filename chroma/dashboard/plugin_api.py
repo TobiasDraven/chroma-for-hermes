@@ -19,19 +19,67 @@ import json
 import logging
 import os
 import re
-import shutil
-import tempfile
 import threading
 import unicodedata
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-if os.name == "nt":  # stdlib only, on both platforms
-    import msvcrt
-else:  # pragma: no cover - exercised on POSIX hosts
-    import fcntl
+# `shutil`, `tempfile`, `time`, `msvcrt` and `fcntl` were here for the store
+# primitives and left with them: the atomic write, the copy-aside and the lock
+# live in `chroma_store.py` now, and this file must not reimplement any of them.
+
+# --- the shared store -------------------------------------------------------
+#
+# The store primitives (atomic write, index, file lock, name gate, allocator)
+# live in `chroma/chroma_store.py`, a stdlib-only module BOTH halves import.
+# The import form matters: the dashboard loads THIS FILE BY PATH, so a relative
+# import has no package to resolve against there, while the agent half and the
+# tests import it as a package member. Resolve the store ONCE, here, never per
+# call — a second store object would be a second set of constants and a second
+# thread lock, which is the defect this extraction exists to fix.
+try:  # package import (agent half, tests, tooling)
+    from .. import chroma_store as _store
+except ImportError:  # loaded by path by the dashboard: no package to import from
+    import importlib.util
+    import sys
+
+    _store = sys.modules.get("chroma_store")
+    if _store is None:
+        _store_path = Path(__file__).resolve().parent.parent / "chroma_store.py"
+        _spec = importlib.util.spec_from_file_location("chroma_store", _store_path)
+        _store = importlib.util.module_from_spec(_spec)
+        sys.modules["chroma_store"] = _store
+        _spec.loader.exec_module(_store)
+
+# Constants are imported by name so no call site changes: `SIDECAR_DIRNAME`,
+# `TRANSPORT_PREFIX` and friends are read all over this file.
+CORE_NAMES = _store.CORE_NAMES
+INDEX_FILENAME = _store.INDEX_FILENAME
+MAX_DUPLICATE_NAMES = _store.MAX_DUPLICATE_NAMES
+MAX_SKIN_NAME_CHARS = _store.MAX_SKIN_NAME_CHARS
+SIDECAR_DIRNAME = _store.SIDECAR_DIRNAME
+TRANSPORT_PREFIX = _store.TRANSPORT_PREFIX
+TRASH_DIRNAME = _store.TRASH_DIRNAME
+WINDOWS_RESERVED_NAMES = _store.WINDOWS_RESERVED_NAMES
+IndexUnreadableError = _store.IndexUnreadableError
+StoreRefused = _store.StoreRefused
+acquire_file_lock = _store.acquire_file_lock
+atomic_write_text = _store.atomic_write_text
+allocate_name = _store.allocate_name
+check_name_length = _store.check_name_length
+guard_name = _store.guard_name
+index_lock = _store.index_lock
+index_path = _store.index_path
+is_unsafe_name = _store.is_unsafe_name
+quarantine_index = _store.quarantine_index
+read_index = _store.read_index
+read_index_for_update = _store.read_index_for_update
+refuse_derived_name = _store.refuse_derived_name
+refuse_reserved_prefix = _store.refuse_reserved_prefix
+release_file_lock = _store.release_file_lock
+slugify = _store.slugify
+write_index = _store.write_index
 
 HERMES_HOME: Path | None = None
 """An explicit override for <hermes home>.
@@ -127,28 +175,11 @@ def _dump_skin_yaml(data: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Write via a sibling temp file then os.replace, so the gateway's skin watcher
-    never observes a half-written YAML (and never a partial palette).
-
-    The temp name is **unique per write** (`mkstemp`), not a fixed `<name>.tmp`.
-    A fixed name is a shared resource: two writers — two concurrent imports, or
-    the index rewrite racing a skin write — collide on it and the second gets
-    ``PermissionError`` from ``os.replace`` on Windows. The temp sits in the
-    target's own directory so the replace stays a same-volume atomic rename.
-    """
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+# `_atomic_write_text` is the store's `atomic_write_text`. An assignment alias,
+# not a wrapper: every call site in this file resolves the module global at call
+# time, which is what keeps `api._atomic_write_text = <flaky>` (the rollback
+# tests) intercepting the real writes.
+_atomic_write_text = atomic_write_text
 
 
 # --- provenance -----------------------------------------------------------
@@ -159,72 +190,42 @@ def _atomic_write_text(path: Path, text: str) -> None:
 #
 # It lives in a SUBDIRECTORY, which matters: the skin engine globs top-level
 # *.yaml only (non-recursive), so this file can never appear as a skin in the CLI.
+#
+# The names, the thread+file lock discipline and the readers/writers live in
+# `chroma_store.py`; the wrappers below pass the PER-REQUEST skins dir in, which
+# is why the home is still resolved here and nowhere in the store.
 
-SIDECAR_DIRNAME = ".chroma"
-INDEX_FILENAME = "index.json"
-TRASH_DIRNAME = "_trash"
-
-# Concurrency model, established from the host source AND from the two instance
-# objects this file actually has:
+# Concurrency model, unchanged by the extraction, now owned by the store:
 #   * `hermes_cli/web_server_dashboard.py` mounts this router BY PATH, while the
 #     agent imports the same file as a package module. Two module objects mean
 #     two `_INDEX_LOCK` objects and one index file; a threading lock alone cannot
 #     order them (R2-02, reproduced with two concurrent forks).
 #   * Inside one module instance every endpoint is a sync `def`, so Starlette
 #     runs it via `run_in_threadpool`: concurrent requests are THREADS.
-# So `_index_lock()` below takes the thread lock FIRST and a stdlib file lock
-# SECOND, and every mutating site uses that one context manager. Reads that
-# tolerate a missing file never take either lock.
-# It guards the whole read-modify-write of the index, because the loss happens
-# between the read and the write, not inside either one.
+# So `_index_lock()` below takes the thread lock FIRST and the store's stdlib
+# FILE lock SECOND (`chroma-atomic.lock`), and every mutating site uses that one
+# context manager. Reads that tolerate a missing file never take either lock.
+# The thread lock stays HERE, per module instance, because a shared one would be
+# an illusion across instances — the file lock is what actually spans them.
 _INDEX_LOCK = threading.Lock()          # threads inside one module instance
-_INDEX_LOCK_FILENAME = "chroma-atomic.lock"  # one file, across instances/processes
-_INDEX_LOCK_WAIT_SECONDS = 5.0
-
-
-class IndexUnreadableError(RuntimeError):
-    """The provenance index exists but cannot be read as a JSON object.
-
-    Raised by every path that is about to WRITE the index: an unread index means
-    we cannot know what we own, and persisting that ignorance would delete the
-    user's provenance. `backup` is where a copy of the bad file was put (or None
-    if even the copy failed)."""
-
-    def __init__(self, path: Path, backup: Path | None, reason: object) -> None:
-        self.path = path
-        self.backup = backup
-        self.reason = reason
-        where = f"a copy was kept at {backup}" if backup else "a copy could not be kept"
-        super().__init__(
-            f"the skin provenance index at {path} is unreadable ({reason}); "
-            f"refusing to overwrite it and lose every record it holds — {where}. "
-            f"Repair or remove the file, then retry."
-        )
 
 
 def _skins_dir() -> Path:
+    """`<hermes home>/skins` for THIS request — created, because every writer
+    assumes it exists. The home itself is resolved per call (see `_home`)."""
     d = _home() / "skins"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def _index_path() -> Path:
-    d = _skins_dir() / SIDECAR_DIRNAME
-    d.mkdir(parents=True, exist_ok=True)
-    return d / INDEX_FILENAME
+    """`<skins>/.chroma/index.json` for THIS request's home."""
+    return index_path(_skins_dir())
 
 
-def _quarantine_index(path: Path) -> Path | None:
-    """Copy an unreadable index beside itself (timestamped). COPY, not move: the
-    original stays where the user expects it for manual repair, and the response
-    can point at a file that holds the exact bytes we could not parse."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    backup = path.with_name(f"{path.name}.unreadable-{stamp}")
-    try:
-        shutil.copy2(path, backup)
-    except OSError:
-        return None
-    return backup
+# `quarantine_index` is the store's, and the overrides/categories readers use it
+# too: the same copy-aside discipline for every sidecar file.
+_quarantine_index = quarantine_index
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -377,47 +378,24 @@ def _sweep_skin_everywhere(name: str, record: dict[str, Any] | None, stamp: str)
 
 
 def _read_index() -> dict[str, Any]:
-    """Return the provenance index for READ-ONLY use, or an empty one if it is
-    missing or corrupt.
+    """The store's lenient read, against THIS request's skins dir.
 
-    A corrupt index must never take the picker down: an unreadable file means we
-    have lost the record of what we own, and the safe reading of that is "nothing
-    is ours" — F1 then refuses to delete, which is the recoverable direction.
-
-    This lenient reading is for *showing*, never for *writing*. Anything that may
-    write the index must go through `_read_index_for_update`, because persisting
-    this `{}` is precisely how a corrupt index becomes data loss.
+    Kept as a named function (not an alias) because the store takes the resolved
+    directory as a parameter: that is what keeps `HERMES_HOME` rebinding — the
+    tests' pin, and the host's per-profile home — in charge of the path.
     """
-    p = _index_path()
-    if not p.is_file():
-        return {}
-    try:
-        parsed = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.warning("chroma index unreadable at %s; treating as empty for read-only views", p)
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return read_index(_skins_dir())
 
 
 def _read_index_for_update() -> dict[str, Any]:
-    """Read the index for a path that is about to write it.
+    """The store's strict read: a PRESENT but unreadable index raises
+    `IndexUnreadableError` instead of returning `{}`.
 
-    Identical to `_read_index` for a missing or valid file, but a file that is
-    PRESENT and unreadable is fatal rather than `{}`: the caller must not write an
-    index derived from a failed read. The bad file is copied aside first, so the
-    provenance survives even when a truncated write or an interloper left it
-    broken. Callers hold `_INDEX_LOCK`.
+    Callers hold `_index_lock()`, and the read-modify-write window is theirs: a
+    test rebinds this module global to pause inside it, which still works because
+    every route looks the name up on this module at call time.
     """
-    p = _index_path()
-    if not p.is_file():
-        return {}
-    try:
-        parsed = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise IndexUnreadableError(p, _quarantine_index(p), exc) from exc
-    if not isinstance(parsed, dict):
-        raise IndexUnreadableError(p, _quarantine_index(p), "the file is not a JSON object")
-    return parsed
+    return read_index_for_update(_skins_dir())
 
 
 def _index_error(err: IndexUnreadableError) -> HTTPException:
@@ -435,7 +413,8 @@ def _index_error(err: IndexUnreadableError) -> HTTPException:
 
 
 def _write_index(index: dict[str, Any]) -> None:
-    _atomic_write_text(_index_path(), json.dumps(index, indent=2, sort_keys=True) + "\n")
+    """Write the index atomically for THIS request's skins dir (store primitive)."""
+    write_index(_skins_dir(), index)
 
 
 def _write_index_or_500(index: dict[str, Any]) -> None:
@@ -477,56 +456,34 @@ def _safe_error(exc: BaseException, action: str) -> str:
     return action
 
 
-def _lock_one_byte(fd: int) -> None:
-    """One non-blocking byte lock, stdlib-only on either platform."""
-    if os.name == "nt":
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-    else:  # pragma: no cover - exercised on POSIX hosts
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+@contextlib.contextmanager
+def _http_refusals():
+    """Turn the store's `StoreRefused` into the `HTTPException` a route raises.
 
-
-def _unlock_one_byte(fd: int) -> None:
-    if os.name == "nt":
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    else:  # pragma: no cover - exercised on POSIX hosts
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    FastAPI lives in this file, never in the store: the store cannot import it
+    (the admission probe has no Hermes packages), so it refuses with a status and
+    a client-safe message and this is the one place they are re-attached to the
+    route's own error type. The store's raw cause stays on `__cause__`.
+    """
+    try:
+        yield
+    except StoreRefused as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
 
 
 def _acquire_file_lock(lock_path: Path) -> int:
-    """Open one lock file and wait, bounded, for a single byte lock.
+    """The store's bounded file lock, refusing as a 503 (as it always has).
 
-    The wait is short on purpose: a lock held by a dead process is released by
-    the OS when its handle closes, and a live one is not worth hanging a request.
-    A timeout is a retryable refusal, never a 500 carrying a filesystem path.
-
-    Takes the path so EVERY store file can share one discipline: the index and
-    the categories file are both whole-file read-modify-writes, and a thread
-    lock alone lets two module objects interleave them.
+    Every sidecar read-modify-write takes this — the index, the overrides file,
+    the categories file — and a test records the lock file's name by rebinding
+    this module global, so the call sites keep calling THIS name.
     """
-    retry = "the skin store is busy; retry in a moment"
-    try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as exc:
-        raise HTTPException(503, _safe_error(exc, retry)) from exc
-    deadline = time.monotonic() + _INDEX_LOCK_WAIT_SECONDS
-    while True:
-        try:
-            _lock_one_byte(fd)
-            return fd
-        except OSError as exc:
-            if time.monotonic() >= deadline:
-                os.close(fd)
-                raise HTTPException(503, _safe_error(exc, retry)) from exc
-            time.sleep(0.05)
+    with _http_refusals():
+        return acquire_file_lock(lock_path)
 
 
-def _release_index_file_lock(fd: int) -> None:
-    try:
-        _unlock_one_byte(fd)
-    except OSError:
-        pass  # the close below releases it on every supported platform
-    finally:
-        os.close(fd)
+# The store's release; the two sidecar locks below call it by name.
+_release_index_file_lock = release_file_lock
 
 
 @contextlib.contextmanager
@@ -536,13 +493,13 @@ def _index_lock():
     The thread lock stays inside: a file lock orders processes and independent
     module objects, a threading lock orders threads that share one object. The
     file lock is taken only by mutating routes; read-only views never call this.
+
+    `_INDEX_LOCK` is passed in rather than taken from the store, so each module
+    INSTANCE keeps its own thread lock (two instances must not share one, which
+    is the defect) while the FILE lock is what actually orders them.
     """
-    with _INDEX_LOCK:
-        fd = _acquire_file_lock(_index_path().with_name(_INDEX_LOCK_FILENAME))
-        try:
-            yield
-        finally:
-            _release_index_file_lock(fd)
+    with _http_refusals(), index_lock(_skins_dir(), _INDEX_LOCK):
+        yield
 
 
 router = APIRouter()
@@ -703,36 +660,9 @@ def _bounded_text(value: str | None, *, field: str, limit: int) -> str:
     return text
 
 
-CORE_NAMES = frozenset(
-    {
-        # Desktop theme names the picker must not shadow.
-        "nous", "midnight", "ember", "mono", "cyberpunk", "slate",
-        # skin-engine built-ins.
-        "default", "classic", "minimal", "nord", "dracula",
-        "monokai", "solarized-light", "solarized-dark", "ansi",
-    }
-)
-
-# A slug is a single word-like token: safe for a flat filename and for config keys.
-_SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-
-# The slug's LENGTH is bounded too, and separately: `_SLUG_RE` bounds the
-# alphabet, not the size. A 300-character slug passes every other guard and
-# then fails in the filesystem itself (`ENAMETOOLONG`), which is a 500 for what
-# is really a bad input. Sixty-four characters is far more than any real skin
-# name needs and far less than any filesystem allows.
-MAX_SKIN_NAME_CHARS = 64
-
-# Windows reserves these as device names, with or without an extension: a file
-# called `con.yaml` is not a file at all, it is the console device — the write
-# silently goes nowhere and the gateway never sees a skin, or the create fails
-# outright. They are legal by `_SLUG_RE`, so they need an explicit refusal; the
-# allowlist shape is right, this is a hole in it.
-WINDOWS_RESERVED_NAMES = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{i}" for i in range(1, 10)}
-    | {f"lpt{i}" for i in range(1, 10)}
-)
+# `CORE_NAMES`, `_SLUG_RE`'s rules, `MAX_SKIN_NAME_CHARS` and
+# `WINDOWS_RESERVED_NAMES` are the store's (imported at the top): the agent half
+# mints names too, and a second copy of that table would drift.
 
 # Colour tokens: `#rgb` or `#rrggbb`, case-insensitive. Nothing else is a colour.
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
@@ -832,21 +762,13 @@ def _validate_colors(*maps: Any) -> None:
 
 
 def _check_name_length(name: str, field: str) -> None:
-    """Refuse a name too long to be a filename, naming the limit.
-
-    A name this backend mints becomes a file, and the filesystem's own limit
-    (255 bytes on ext4/NTFS) is not a validation rule the user can act on."""
-    if len(name) > MAX_SKIN_NAME_CHARS:
-        raise HTTPException(
-            400, f"{field} is too long (max {MAX_SKIN_NAME_CHARS} characters)"
-        )
+    """The store's length cap, refused as the 400 the routes have always raised."""
+    with _http_refusals():
+        check_name_length(name, field)
 
 
-def _is_unsafe_name(name: str) -> bool:
-    # Only strict slugs reach the filesystem; anything else is path-traversal
-    # or a weird identifier which we simply refuse. A reserved device name is a
-    # legal slug that is still not writable on Windows.
-    return not bool(_SLUG_RE.match(name)) or name in WINDOWS_RESERVED_NAMES
+# The store's predicate: no refusal, so no translation to do.
+_is_unsafe_name = is_unsafe_name
 
 
 @router.post("/import")
@@ -1056,59 +978,24 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
 # created.
 
 
-def _refuse_reserved_prefix(clean: str, field: str) -> None:
-    """Refuse a name in the derived-transport namespace.
+# The three refusals are the store's (`refuse_reserved_prefix`,
+# `refuse_derived_name`, `guard_name`): the agent half mints names through the
+# same gate, and the messages must not fork. They refuse with `StoreRefused`, so
+# these wrappers re-attach the route's `HTTPException` — same status, same text.
 
-    `theme-picker-*` files in the skins dir are mode-locked transports, not owned
-    skins: `_owned_skin_count` excludes them, so a user skin with that prefix was
-    counted nowhere and minted past the cap (five at a cap of one, proven), and one
-    named after a built-in transport could become that built-in's authored palette.
-    The prefix is reserved, so the hole closes at the name gate rather than in the
-    counter.
-    """
-    if clean.startswith(TRANSPORT_PREFIX):
-        raise HTTPException(
-            400,
-            f"{field} may not start with '{TRANSPORT_PREFIX}' — the prefix is reserved "
-            f"for the derived mode transports",
-        )
+def _refuse_reserved_prefix(clean: str, field: str) -> None:
+    with _http_refusals():
+        refuse_reserved_prefix(clean, field)
 
 
 def _refuse_derived_name(clean: str, field: str) -> None:
-    """Refuse a skin name in the derived-transport namespace.
-
-    Every owned skin is projected into `<skin>-light.yaml` and
-    `<skin>-dark.yaml`. Allowing a first-class skin to take one of those names
-    gives TWO store entries one file: whichever skin writes last replaces the
-    other's palette, and deleting the owner trashes the other's file. Refuse at
-    creation, where the caller can choose another name, rather than at mint time,
-    where the collision is a 500 after files have moved.
-    """
-    if clean.endswith(("-light", "-dark")):
-        raise HTTPException(
-            400,
-            f"{field} may not end with '-light' or '-dark' — those names are "
-            "reserved for the per-mode transports derived from a skin",
-        )
+    with _http_refusals():
+        refuse_derived_name(clean, field)
 
 
 def _guard_name(value: str, *, field: str, allow_derived: bool = False) -> str:
-    """Normalise and vet a user-supplied skin name. The name becomes a path.
-
-    Creating a name reserves the transport suffix namespace. Lookup paths such
-    as delete, export and a rename's SOURCE pass ``allow_derived=True``: a skin
-    written before this rule must stay readable and removable.
-    """
-    clean = (value or "").strip().lower()
-    if _is_unsafe_name(clean):
-        raise HTTPException(400, f"{field} must be a slug (lower-case, hyphens)")
-    _check_name_length(clean, field)
-    _refuse_reserved_prefix(clean, field)
-    if not allow_derived:
-        _refuse_derived_name(clean, field)
-    if clean in CORE_NAMES:
-        raise HTTPException(409, f"'{clean}' is a built-in skin")
-    return clean
+    with _http_refusals():
+        return guard_name(value, field=field, allow_derived=allow_derived)
 
 
 def _owned_record(name: str, index: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1690,7 +1577,8 @@ EDITOR_MODES: tuple[str, ...] = ("light", "dark")
 # Everything Chroma mints for a scene is named `theme-picker-<scene>-<mode>.yaml`
 # at the top level of the skins dir — literally the file the CLI reads. That makes
 # it both the proof a scene exists AND the authored palette a Reset restores.
-TRANSPORT_PREFIX = "theme-picker-"
+# `TRANSPORT_PREFIX` itself is imported from the store (it guards minted names
+# there too, so the prefix and the gate cannot drift apart).
 
 _OVERRIDES_FILENAME = "overrides.json"
 
@@ -2960,41 +2848,16 @@ def _new_owned_record(
     return record
 
 
-# How many names `POST /skins/duplicate` tries before giving up: `<base>` itself,
-# then `<base>-2` … `<base>-50`. The bound stops a pathological base from walking
-# the directory forever; when it is hit the honest answer is a 422.
-MAX_DUPLICATE_NAMES = 50
-
+# The name allocator is the store's (`allocate_name`): `<base>`, then `<base>-2`
+# … `<base>-50`, checking the index AND the disk under the store lock, and
+# refusing with a named 400 when the budget is spent. `MAX_DUPLICATE_NAMES` is
+# imported from the store; this wrapper keeps the (base, index, skins_dir)
+# argument order the routes and the property tests already call.
 
 def _free_duplicate_name(base: str, index: dict[str, Any], skins_dir: Path) -> tuple[str, bool]:
-    """The first free fork name for `base`, and whether it differs from `base`.
-
-    "Free" means BOTH no file on disk AND no record in the index: either alone
-    would collide — a file this call would overwrite, or a name the picker still
-    resolves. Callers hold `_INDEX_LOCK`, so the check and the write are one step.
-
-    The suffix is part of the LENGTH budget, not an afterthought. Appending `-2`
-    to an already-capped name produced a 66-character file the writer accepted
-    and every name-addressed route then refused, so the base is shortened to fit
-    and the candidate is passed through the full name guard before use.
-    """
-    for attempt in range(MAX_DUPLICATE_NAMES):
-        suffix = "" if attempt == 0 else f"-{attempt + 1}"
-        if len(base) + len(suffix) > MAX_SKIN_NAME_CHARS:
-            base = base[: MAX_SKIN_NAME_CHARS - len(suffix)]
-        candidate = base + suffix
-        try:
-            candidate = _guard_name(candidate, field="new name")
-        except HTTPException:
-            continue
-        if candidate in index or (skins_dir / f"{candidate}.yaml").exists():
-            continue
-        return candidate, candidate != base
-    raise HTTPException(
-        400,
-        f"no usable free name for '{base}' fits within {MAX_SKIN_NAME_CHARS} "
-        "characters; choose a shorter name",
-    )
+    """The first free fork name for `base`, and whether it differs from `base`."""
+    with _http_refusals():
+        return allocate_name(skins_dir, index, base)
 
 
 @router.post("/skins/duplicate")
@@ -3229,16 +3092,9 @@ def _pack_path(slug: str) -> Path:
     return _packs_dir() / f"{slug}.json"
 
 
-def _slugify(value: str) -> str:
-    """Turn a human name into a slug: lower-case, hyphens, nothing else.
-
-    Deliberately UNBOUNDED. This is the normaliser every lookup uses, and a name
-    that was stored before a cap existed must still normalise to itself so a route
-    can address it. The cap belongs to the two callers that MINT something new:
-    `_slugify_id` below for ids, and the pack routes, which refuse an overlong
-    name outright rather than silently shortening what the user typed.
-    """
-    return re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
+# `_slugify` is the store's `slugify`: the same unbounded normaliser, shared with
+# the agent half so a name minted there resolves here.
+_slugify = slugify
 
 
 def _slugify_id(value: str) -> str:

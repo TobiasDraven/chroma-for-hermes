@@ -35,7 +35,7 @@ name: chroma
 version: 2.11.2
 manifest_version: 1
 kind: standalone
-provides_tools: []
+provides_tools: [chroma_ping]
 provides_hooks: []
 requires_env: []
 requires_hermes: ">=0.22.2"

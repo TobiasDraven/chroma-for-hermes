@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[1] / "chroma"
 MANIFEST_PATH = ROOT / "plugin.yaml"
 AGENT_ENTRYPOINT = ROOT / "__init__.py"
 DASHBOARD_API = ROOT / "dashboard" / "plugin_api.py"
+STORE_MODULE = ROOT / "chroma_store.py"
 INSTALL_DIR = ROOT / "install"
 
 # Third-party packages the dashboard half is allowed to import. Both are
@@ -236,7 +237,7 @@ def test_no_package_manager_invocation_in_shipped_entrypoints():
     """No shipped entrypoint may run a package manager."""
     # scripts/*.py are developer tools (the build, the gates), not shipped
     # entrypoints - they are deliberately NOT scanned here.
-    targets = [MANIFEST_PATH, AGENT_ENTRYPOINT, DASHBOARD_API]
+    targets = [MANIFEST_PATH, AGENT_ENTRYPOINT, DASHBOARD_API, STORE_MODULE]
     targets.extend(sorted(p for p in INSTALL_DIR.rglob("*") if p.is_file()))
 
     problems: list[str] = []
@@ -284,6 +285,43 @@ def test_dashboard_imports_only_host_provided_third_party_packages():
         f"the host does not provide. Only {sorted(HOST_PROVIDED_PACKAGES)} are "
         "allowed - a new third-party import here is a silent dependency that "
         "installing the plugin would have to resolve."
+    )
+
+
+def test_store_module_is_stdlib_only_and_never_imports_the_dashboard_half():
+    """``chroma_store.py`` is the agent half's only local import: stdlib, nothing else.
+
+    ``register()`` imports it (``chroma/__init__.py``), and the admission probe
+    imports the entrypoint in a scratch subprocess with no Hermes packages
+    available — so a third-party import here is a broken install, not a
+    dependency the host could resolve. It must also stay a LEAF: the dashboard
+    loads ``plugin_api.py`` by file path, and a store that imported back into it
+    would create a second module object with its own lock.
+    """
+    assert STORE_MODULE.is_file(), f"missing store module {STORE_MODULE}"
+
+    source = STORE_MODULE.read_text(encoding="utf-8")
+    modules = _imported_top_level_modules(source)
+
+    non_stdlib = sorted(m for m in modules if m not in sys.stdlib_module_names)
+    assert not non_stdlib, (
+        f"chroma_store.py imports non-stdlib module(s) {non_stdlib}. It is imported "
+        "by the agent entrypoint, which the admission probe loads in an interpreter "
+        "with no Hermes packages and no third-party libraries."
+    )
+
+    forbidden = sorted({"fastapi", "pydantic", "hermes_constants", "plugin_api"} & modules)
+    assert not forbidden, (
+        f"chroma_store.py imports {forbidden}. The store is the seam BETWEEN the two "
+        "halves: importing either half back into it re-creates the two-module-instance "
+        "defect it exists to fix."
+    )
+
+    tree = ast.parse(source)
+    relative = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level]
+    assert not relative, (
+        f"chroma_store.py uses relative import(s) {relative}. The dashboard imports the "
+        "store BY PATH, where a relative import has no package to resolve against."
     )
 
 

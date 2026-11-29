@@ -5,6 +5,19 @@ Notable changes to Chroma are documented here. This project uses
 
 ## [Unreleased]
 
+### Added
+
+- **A store seam the agent half can import.** `chroma/chroma_store.py` holds the
+  index, lock, name-gate and allocator primitives with the standard library
+  only; the resolved skins directory is a parameter, so a tool and the dashboard
+  can resolve it from different roots. `dashboard/plugin_api.py` delegates and
+  keeps every route, path and status unchanged.
+- **`chroma_ping`, a temporary tool** proving an agent can reach the store from
+  a live session. Registered with keyword arguments only; it reports the
+  resolved skins directory, whether it exists, and never raises.
+- **A `chroma-design` skill** registered by the plugin, so the agent that
+  authors a theme reads the same rules a human does.
+
 ## [2.11.2] - 2026-11-29
 
 ### Fixed
