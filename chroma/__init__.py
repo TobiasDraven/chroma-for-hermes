@@ -30,8 +30,10 @@ deliberately has no Hermes packages available — so importing
 local import is ``chroma_store``, which is standard library only.
 
 V2.3 P0 registers ONE temporary tool, ``chroma_ping``, to prove the agent half
-can reach the same store the dashboard writes. It is replaced by
-``chroma_theme`` / ``chroma_gallery`` in P3 and removed in P5.
+can reach the same store the dashboard writes. P3a adds ``chroma_theme`` — the
+tool that writes a real skin — beside it; ``chroma_ping`` stays until P5, because
+it is the proven live seam. The schema for ``chroma_theme`` lives here with the
+registration, not in the tool module: it is what the HOST shows the model.
 """
 
 from __future__ import annotations
@@ -40,9 +42,11 @@ import json
 import os
 from pathlib import Path
 
-from .chroma_store import skins_dir
+from .chroma_store import MAX_SKIN_NAME_CHARS, skins_dir
+from .chroma_tools import ASSIGNABLE_PACKS, handle_theme
 
 _TOOL_NAME = "chroma_ping"
+_THEME_TOOL_NAME = "chroma_theme"
 _TOOLSET = "chroma"
 _SKILL_NAME = "chroma-design"
 
@@ -62,6 +66,107 @@ _SCHEMA = {
         }
     },
     "required": [],
+}
+
+# Every field, its type, its default, and which are required (V2.3 §4). Closed:
+# an undeclared name is a caller's mistake, and the handler ignores what it does
+# not model, so silence there would be a tool that "worked" and changed nothing.
+_THEME_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Create a Hermes skin from seed colours, or edit an existing skin in place. "
+        "Writes the skin file, its provenance record and both mode transports, and "
+        "returns the granted name with every palette correction it had to make."
+    ),
+    "properties": {
+        "name": {
+            "type": "string",
+            "description": (
+                "REQUIRED. The label the user sees ('Alpine Morning'). The file slug "
+                f"is minted from it and may differ; max {MAX_SKIN_NAME_CHARS} characters."
+            ),
+        },
+        "background": {
+            "type": "string",
+            "description": (
+                "REQUIRED. Base surface seed, '#rrggbb'. Its lightness may be moved to "
+                "hold the WCAG floors; the result says what moved."
+            ),
+        },
+        "accent": {
+            "type": "string",
+            "description": "REQUIRED. Brand colour seed, '#rrggbb' — one accent, used sparingly.",
+        },
+        "description": {
+            "type": "string",
+            "default": "",
+            "description": "One line shown on the card. Defaults to the label.",
+        },
+        "mode": {
+            "type": "string",
+            "enum": ["dark", "light", "both"],
+            "default": "both",
+            "description": "A generation hint only: the file always carries BOTH palettes.",
+        },
+        "secondary": {
+            "type": "string",
+            "default": None,
+            "description": (
+                "Optional second accent seed, '#rrggbb'. Default: derived from the background."
+            ),
+        },
+        "foreground": {
+            "type": "string",
+            "default": None,
+            "description": (
+                "Optional ink seed, '#rrggbb'. Default: derived to hold 7:1 on the background."
+            ),
+        },
+        "pack": {
+            "type": "string",
+            "enum": list(ASSIGNABLE_PACKS),
+            "default": "studio",
+            "description": "Catalogue pack. 'core' is the built-in catalogue: not assignable.",
+        },
+        "category": {
+            "type": "string",
+            "default": "",
+            "description": (
+                "An existing category id or title. A value that matches nothing is NOT "
+                "created: the skin is written uncategorised and the result suggests instead."
+            ),
+        },
+        "energy": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 2,
+            "description": "Card energy, 0 (quiet) to 5 (vivid).",
+        },
+        "base": {
+            "type": "string",
+            "default": "",
+            "description": (
+                "Existing skin (label or slug) to layer the new seeds over; required "
+                "when in_place is true."
+            ),
+        },
+        "in_place": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "Edit `base` itself instead of creating a skin. The first edit snapshots "
+                "the original under .chroma/_originals/ and never overwrites it."
+            ),
+        },
+        "apply": {
+            "type": "boolean",
+            "default": True,
+            "description": "Also apply the skin to the running UI. false saves without applying.",
+        },
+    },
+    "required": ["name", "background", "accent"],
+    "additionalProperties": False,
 }
 
 
@@ -111,6 +216,21 @@ def register(ctx) -> None:
         schema=_SCHEMA,
         handler=_ping,
         description="Report where Chroma's skins live and whether the directory is readable.",
+        emoji="🎨",
+    )
+    # The tool that writes a skin. `handle_theme` is the adapter the registry needs:
+    # it returns the JSON TEXT the host requires, over `chroma_tools.chroma_theme`'s
+    # contract dict (tools/registry.py:1059-1074). Every argument below is a keyword
+    # for the reason above: a positional `description` binds to `check_fn`.
+    ctx.register_tool(
+        name=_THEME_TOOL_NAME,
+        toolset=_TOOLSET,
+        schema=_THEME_SCHEMA,
+        handler=handle_theme,
+        description=(
+            "Create a Hermes skin from seed colours or edit an existing one in place: "
+            "writes the skin file, its provenance record and both mode transports."
+        ),
         emoji="🎨",
     )
     ctx.register_skill(

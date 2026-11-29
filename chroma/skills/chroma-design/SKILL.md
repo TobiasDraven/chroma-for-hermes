@@ -52,3 +52,29 @@ user cannot explain.
 A label is human text ("Alpine Morning"); the slug is minted, never chosen —
 `dracula` becomes `dracula-2`. Names that end `-light`/`-dark` belong to the
 per-mode transports.
+
+## Seeds in, record out
+
+`chroma_theme` takes seeds — `background` and `accent`, optionally `secondary` and
+`foreground` — and returns a written skin: both palettes derived to the floors above,
+the fonts, pack, energy and provenance, plus a `corrections` list naming every role
+whose lightness had to move and why. You do not author 43 tokens by hand and you do
+not pick a filename: the slug is minted from the label and the file's `name` always
+equals its stem. A `category` that matches an existing title or id is assigned; one
+that matches nothing is never created — the skin is written uncategorised and the
+result carries `category_suggestion`. `in_place: true` with a `base` restyles that
+skin and snapshots the original once, before the first change, so `revert` has
+somewhere to return to.
+
+Refusals are JSON, never a crash, and each names the field at fault: `invalid_hex`
+(a seed is not `#rrggbb`), `invalid_name` (empty, unsafe or over 64 characters),
+`invalid_argument` (a bad `pack`, `mode`, `energy` or flag — `core` is the built-in
+catalogue and is never assignable), `unknown_base` (`base` names no skin),
+`in_place_without_base`, `palette_floor_unreachable` (the named token cannot hold its
+floor for these seeds), `store_unavailable` (no readable skins directory) and
+`internal_error` (anything unexpected; the message carries the exception class).
+Read the refusal, fix that field, call again — do not retry unchanged.
+
+`apply` defaults to true, but nothing is applied until P3b: a successful call reports
+`"delivery": "deferred"` and `"applied": false`, and the skin is on disk for the
+pane to pick up.

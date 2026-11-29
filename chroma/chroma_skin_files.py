@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "refuse_control_characters", "yaml_scalar", "dump_skin_yaml",
-    "mint_owned_pair", "write_owned_skin",
+    "read_skin_yaml", "mint_owned_pair", "write_owned_skin", "write_skin_record",
 ]
 
 
@@ -101,12 +101,21 @@ def refuse_control_characters(text: str, field: str) -> None:
 
 
 def yaml_scalar(value: Any, field: str = "value") -> str:
-    """Emit one YAML scalar. Only plain strings reach here (hex colours, names,
-    descriptions), so single-quoting with doubled quotes is sufficient.
+    """Emit one YAML scalar, keeping the type the record declared.
 
-    A control character is refused rather than escaped: see
-    `refuse_control_characters` for why a refusal is the honest answer.
+    A string is single-quoted with doubled quotes (hex colours, names,
+    descriptions), and a control character in it is refused rather than
+    escaped: see `refuse_control_characters` for why a refusal is the honest
+    answer. An int or a bool is emitted as a BARE literal, never as a quoted
+    string — a record that says ``schema_version: 2`` must not come back as
+    ``'2'``, because `check-packs.py`, `generate-gallery.py` and
+    `regenerate.py` all compare it with ``!= 2`` and would refuse a
+    tool-written skin as if it were a different format.
     """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
     text = str(value)
     refuse_control_characters(text, field)
     return "'" + text.replace("'", "''") + "'"
@@ -133,6 +142,69 @@ def dump_skin_yaml(data: dict[str, Any]) -> str:
         else:
             lines.append(f"{key}: {yaml_scalar(value, key)}")
     return "\n".join(lines) + "\n"
+
+
+def _unscalar(value: str) -> str:
+    """Undo `yaml_scalar`: strip one layer of single quotes, un-double any inside.
+
+    The dashboard has this same helper (``plugin_api._unscalar``) because it reads
+    the same files; both are three lines over the SAME writer, so they cannot
+    disagree about a shape only this module emits.
+    """
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _typed(value: str) -> Any:
+    """Undo `yaml_scalar`, including the TYPE: the exact inverse of the writer.
+
+    A quoted token is text by definition ('2' is a string). An unquoted token is
+    read back as the literal the writer emitted: an integer or a boolean. Without
+    this the reader returns '2' for `schema_version: 2`, and an in-place edit then
+    writes the quoted string back — the file changes format on every save, and
+    three validators in this repo (`check-packs.py`, `generate-gallery.py`,
+    `regenerate.py`) compare that field with `!= 2`.
+    """
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if value in ("true", "false"):
+        return value == "true"
+    if value.lstrip("-").isdigit():
+        return int(value)
+    return value
+
+
+def read_skin_yaml(text: str) -> dict[str, Any]:
+    """Parse the flat shape `dump_skin_yaml` writes: top-level `key: 'v'` scalars
+    plus nested `key:` blocks of indented `inner: 'v'`.
+
+    The inverse of the writer above, for the one caller that must READ a skin it
+    did not author before rewriting it: an in-place edit layers new seeds over the
+    record already on disk and must not drop the fonts or metadata it does not
+    touch. Not a general YAML parser — anything it does not model is left out of
+    the result rather than guessed at, exactly like the dashboard's reader.
+    """
+    data: dict[str, Any] = {}
+    current: dict[str, Any] | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if raw[:1] in (" ", "\t"):
+            if current is not None:
+                key, _, value = raw.strip().partition(":")
+                current[key.strip()] = _typed(value.strip())
+            continue
+        key, _, value = raw.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if value == "":
+            current = {}
+            data[key] = current
+        else:
+            current = None
+            data[key] = _typed(value)
+    return data
 
 
 # --- the ordered write ----------------------------------------------------
@@ -341,5 +413,94 @@ def write_owned_skin(
 
     logger.info("chroma: wrote owned skin %s (%d transport(s))", final_name, len(created))
     return final_name, record
+
+
+def write_skin_record(
+    skins_dir: Path,
+    record: dict[str, Any],
+    *,
+    label: str,
+    category: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Create an owned skin from a FULL record — the agent's one create.
+
+    ``write_owned_skin`` writes the two-key preview shape the dashboard's import
+    path has always written (name, description, `colors`). This writes the whole
+    V2.3 record: schema, design spec, both authored palettes, typography, energy
+    and provenance. It is a second entry point rather than a refactor of the first
+    because the two callers promise different files: an import that suddenly
+    carried twenty-five keys would change every existing import, and a tool that
+    wrote the two-key shape would ship a skin with one palette (plan §9).
+
+    Everything else is the SAME write, deliberately: the slug comes from `label`
+    through `_mint_base` and `allocate_name` under one `index_lock`, the file lands
+    first, then the provenance record, then both transports, and any failure after
+    the first write leaves the tree byte-identical to before the call.
+
+    ``record`` must already be the complete skin. Its ``name`` is OVERWRITTEN with
+    the granted slug before serialising, because the file's own ``name`` has to
+    equal its stem (``scripts/check-packs.py:106-107``, and the picker addresses a
+    skin by the name in its file). Returns the granted name and the index record.
+    """
+    base = _mint_base(label)
+    with index_lock(skins_dir):
+        try:
+            index = read_index_for_update(skins_dir)
+        except IndexUnreadableError as exc:
+            raise StoreRefused(
+                500,
+                "the skin index is unreadable, so this skin's provenance could not be "
+                "recorded; nothing was written. Repair or remove the index file, then retry",
+            ) from exc
+
+        index_file = index_path(skins_dir)
+        prior_index = index_file.read_bytes() if index_file.is_file() else None
+
+        final_name, _renamed = allocate_name(skins_dir, index, base)
+        skin = dict(record)
+        skin["name"] = final_name
+        if not str(skin.get("label") or "").strip():
+            skin["label"] = label.strip() or final_name
+        # Serialise BEFORE the first write: a value the writer cannot express
+        # (a control character, a list) is refused while the tree is untouched.
+        payload = dump_skin_yaml(skin)
+        target = skins_dir / f"{final_name}.yaml"
+
+        atomic_write_text(target, payload)
+
+        entry: dict[str, Any] = {
+            "source": str(skin.get("source") or "chroma"),
+            "label": str(skin.get("label") or label or final_name),
+            "category": category,
+            "importedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        if skin.get("pack"):
+            entry["pack"] = str(skin["pack"])
+        index[final_name] = entry
+        try:
+            write_index(skins_dir, index)
+        except OSError:
+            _unlink_quietly(target)
+            raise
+
+        created: list[Path] = []
+        try:
+            mint_owned_pair(
+                skins_dir,
+                final_name,
+                skin.get("light_colors") or {},
+                skin.get("dark_colors") or {},
+                str(skin.get("label") or label or final_name),
+                created=created,
+            )
+        except BaseException:
+            for path in reversed(created):
+                _unlink_quietly(path)
+            _restore_index_bytes(index_file, prior_index)
+            _unlink_quietly(target)
+            raise
+
+    logger.info("chroma: wrote skin record %s (%d transport(s))", final_name, len(created))
+    return final_name, entry
 
 

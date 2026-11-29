@@ -62,8 +62,14 @@ def test_tool_is_registered_with_keywords():
 
     chroma.register(ctx)
 
-    assert len(ctx.calls) == 1, f"expected exactly one tool registration, got {len(ctx.calls)}"
-    args, kwargs = ctx.calls[0]
+    # P3a registers a SECOND tool (`chroma_theme`) beside the P0 seam, so this
+    # selects the ping by name instead of counting calls; the keyword-only
+    # guarantee it pins is asserted across every registration below.
+    pings = [call for call in ctx.calls if call[1].get("name") == "chroma_ping"]
+    assert len(pings) == 1, f"expected exactly one chroma_ping registration, got {len(pings)}"
+    for other_args, _other_kwargs in ctx.calls:
+        assert other_args == (), f"a registration used positional argument(s) {other_args!r}"
+    args, kwargs = pings[0]
     # The defect this pins: `register_tool(name, toolset, schema, handler,
     # "a description")` binds the description to check_fn and raises nothing.
     assert args == (), f"register_tool was called with positional argument(s) {args!r}"
