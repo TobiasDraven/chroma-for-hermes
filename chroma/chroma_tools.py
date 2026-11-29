@@ -6,9 +6,10 @@ ordered write. It never raises: a refusal is JSON with a machine code, a sentenc
 can act on, and the field that caused it. The JSON Schema lives with the registration
 (``chroma/__init__.py``).
 
-``build_skin`` is pure — seeds in, a record out, no I/O. Delivery is P3b/P4: ``deliver``
-is the SEAM and returns ``"deferred"``, so ``apply: true`` honestly reports
-``"applied": false`` — a socket ack is not a repaint (plan §5).
+``build_skin`` is pure — seeds in, a record out, no I/O. Delivery lives in
+``chroma_delivery``: it records the pending entry, nudges the session that asked
+and returns the honest outcome, so ``apply: true`` never claims a repaint on the
+strength of a socket (plan §5).
 
 Standard library plus ``chroma.palette`` and the store modules only: the admission probe
 imports this module where no FastAPI and no Hermes packages exist.
@@ -25,8 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from . import palette
+from .chroma_delivery import deliver
 from .chroma_skin_files import (atomic_write_text, dump_skin_yaml, mint_owned_pair,
-                                read_skin_yaml, refuse_control_characters, write_skin_record)
+                                pending_corrupt, read_skin_yaml, refuse_control_characters,
+                                write_skin_record)
 from .chroma_store import (MAX_SKIN_NAME_CHARS, SIDECAR_DIRNAME, IndexUnreadableError,
                            StoreRefused, index_lock, index_path, read_index_for_update,
                            skins_dir as store_skins_dir, slugify, write_index)
@@ -300,19 +303,6 @@ def _layer(path: Path, name: str, seeds: dict[str, str], label: str, description
     return record
 
 
-def deliver(name: str, profile: str) -> str:
-    """SEAM — P3b/P4 owns delivery. Nothing is applied here, on purpose.
-
-    The real step is three parts and none optional (plan §5): a pending record in the
-    sidecar keyed by `profile`, a `plugin.chroma.skins.changed` emit when the owner
-    advertises `plugin-rpc-v1`, and a pane that applies and acks. Until then this returns
-    ``"deferred"``: it raises nothing, writes nothing, and the caller reports the skin as
-    NOT applied rather than claiming a repaint nobody saw.
-    """
-    logger.debug("chroma: delivery for %r on profile %r is deferred to P3b", name, profile)
-    return "deferred"
-
-
 def _validated(params: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """(arguments, refusal) — every refusal names the field that caused it."""
     label = params.get("name")
@@ -383,7 +373,7 @@ def _validated(params: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str,
     }, None
 
 
-def _run(params: dict[str, Any], profile: str) -> dict[str, Any]:
+def _run(params: dict[str, Any], *, session_id: str = "") -> dict[str, Any]:
     """Validate, build, write, answer. One skin per call."""
     args, refusal = _validated(params)
     if refusal is not None:
@@ -438,14 +428,21 @@ def _run(params: dict[str, Any], profile: str) -> dict[str, Any]:
         return _refusal("store_unavailable",
                         f"the skin store could not be written: {exc}; nothing was left half-written", None)
 
-    delivery = deliver(granted, profile) if args["apply"] else "skipped"
+    # Read the bookkeeping BEFORE delivery repairs it: the caller must be told the
+    # sidecar it found was corrupt, not shown the good file this call just wrote.
+    corrupt = pending_corrupt(skins) if args["apply"] else False
+    delivery = deliver(granted, session_id=session_id) if args["apply"] else "skipped"
     return {
         "ok": True,
         "name": granted,
         "label": str(record.get("label") or args["label"]),
         "path": str((skins / f"{granted}.yaml").resolve()),
-        "applied": delivery is True,
+        # `applied` is the pane's ack, and nothing here waits for one: an emit the
+        # host accepted is a frame a viewer took, not a repaint anyone saw (§5).
+        "applied": False,
         "delivery": delivery,
+        "pending": delivery != "skipped",
+        "pending_corrupt": corrupt,
         "pack": str(record.get("pack") or args["pack"]),
         "category": str(entry.get("category") or ""),
         "transport": [f"{granted}-light", f"{granted}-dark"],
@@ -455,21 +452,24 @@ def _run(params: dict[str, Any], profile: str) -> dict[str, Any]:
     }
 
 
-def chroma_theme(args: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+def chroma_theme(args: dict[str, Any] | None = None, *,
+                 session_id: str | None = None, **kwargs: Any) -> dict[str, Any]:
     """The tool: seeds in, a written skin and its contract JSON out.
 
     Hermes dispatches ``handler(args, **context)`` (``tools/registry.py:1099``) while the
     tool's fields are keyword arguments (plan §4), so both shapes are merged; the host's
-    ``session_id``/``conversation_id``/``profile`` arrive in ``kwargs`` and unknown names
-    are ignored. NEVER raises: an unexpected exception is `internal_error` carrying its
-    class, because a raise here is a dead turn for the user.
+    ``session_id``/``conversation_id`` arrive in ``kwargs`` and it is ``session_id`` that
+    the delivery emit targets — there is no ``ctx.session_id`` to read
+    (``model_tools.py:853-854``). ``session_id`` is declared so a caller can pass it
+    without the name being swallowed by the merge, and a registered handler that drops
+    it would deliver nothing. NEVER raises: an unexpected exception is `internal_error`
+    carrying its class, because a raise here is a dead turn for the user.
     """
     params: dict[str, Any] = dict(args or {})
     for key, value in kwargs.items():
         params.setdefault(key, value)
-    profile = str(params.get("profile") or os.environ.get("HERMES_PROFILE") or "")
     try:
-        return _run(params, profile)
+        return _run(params, session_id=session_id if isinstance(session_id, str) else "")
     except StoreRefused as exc:
         return _refusal("store_unavailable", exc.detail, None)
     except OSError as exc:

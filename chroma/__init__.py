@@ -42,6 +42,7 @@ import json
 import os
 from pathlib import Path
 
+from .chroma_delivery import register_ctx as register_delivery_ctx
 from .chroma_store import MAX_SKIN_NAME_CHARS, skins_dir
 from .chroma_tools import ASSIGNABLE_PACKS, handle_theme
 
@@ -210,6 +211,9 @@ def register(ctx) -> None:
     silently, with no error at registration time. ``tests/test_store_seams.py``
     pins the keyword form.
     """
+    # Delivery needs the context LATER, from a tool handler that gets no ctx
+    # argument: keep it here, before the first tool can be called.
+    register_delivery_ctx(ctx)
     ctx.register_tool(
         name=_TOOL_NAME,
         toolset=_TOOLSET,

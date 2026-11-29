@@ -66,6 +66,11 @@ except ImportError:  # loaded by path by the dashboard: no package to import fro
     _skin_files = sys.modules.get("chroma_skin_files")
     if _skin_files is None:
         _skin_files_path = Path(__file__).resolve().parent.parent / "chroma_skin_files.py"
+        # chroma_skin_files imports its siblings (chroma_store, chroma_yaml,
+        # chroma_pending) by plain name once the package branch fails, so its own
+        # directory has to be importable before we execute it.
+        if str(_skin_files_path.parent) not in sys.path:
+            sys.path.insert(0, str(_skin_files_path.parent))
         _spec = importlib.util.spec_from_file_location("chroma_skin_files", _skin_files_path)
         _skin_files = importlib.util.module_from_spec(_spec)
         sys.modules["chroma_skin_files"] = _skin_files
@@ -226,6 +231,18 @@ def _skins_dir() -> Path:
 def _index_path() -> Path:
     """`<skins>/.chroma/index.json` for THIS request's home."""
     return index_path(_skins_dir())
+
+
+def _profile_name() -> str:
+    """The profile THIS request is for — the pending sidecar's key.
+
+    The home is already per-request (`_home`), so the NAME comes from its shape,
+    and the rule lives in the store so the agent's tool (which writes the record)
+    and these routes (which read and ack it) can never key it differently:
+    `<root>/profiles/<name>` is that profile, anything else is the profile a
+    launcher pinned (`HERMES_PROFILE_NAME`/`HERMES_PROFILE`) or "default".
+    """
+    return _skin_files.profile_name(_home())
 
 
 # `quarantine_index` is the store's, and the overrides/categories readers use it
@@ -4019,3 +4036,57 @@ def purge_trash(retention_days: int = TRASH_RETENTION_DAYS) -> dict[str, Any]:
         except OSError as exc:
             logger.warning("chroma trash purge failed at %s: %s", path, exc)
     return {"ok": True, "removed": removed}
+
+
+# --- delivery: the pending record and its ack (plan §5) --------------------
+#
+# The pane fetches this on mount and on `plugin.chroma.skins.changed`, applies
+# through handThemeToProvider, then acks. Both routes are thin ON PURPOSE: the
+# rule (the store's lock, the atomic write, corruption-is-not-fatal) lives in
+# `chroma_skin_files` beside the record itself, and a route only answers "which
+# profile, which skins dir". The gallery verb and Revert are P3c.
+
+
+class PendingAckRequest(BaseModel):
+    """One pane's ack. `profile` is the value GET /pending returned; a different
+    one names a record this profile's store does not hold (404), never a target."""
+
+    profile: str = ""
+    name: str
+
+
+@router.get("/pending")
+def get_pending() -> dict[str, Any]:
+    """This profile's newest delivery, acked or not, plus whether the file rotted.
+
+    The record is returned as stored — `acked` included — so a pane that reloads
+    after another window took the event does not re-apply a skin it must not.
+    """
+    profile = _profile_name()
+    record, corrupt = _skin_files.pending_state(_skins_dir(), profile)
+    return {"ok": True, "profile": profile, "pending": record, "corrupt": corrupt}
+
+
+@router.post("/pending/ack")
+def ack_pending(request: PendingAckRequest) -> dict[str, Any]:
+    """Ack one delivery: 200 when there was one to ack, 200 when it was already
+    acked (`acked: false` — idempotent, because two windows take one frame), 404
+    when nothing matches: no record for this profile, or a record for another name.
+    """
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(400, "name is required: the skin this ack is for")
+    profile = _profile_name()
+    requested = request.profile.strip()
+    if requested and requested != profile:
+        raise HTTPException(404, f"no pending skin '{name}' for profile '{requested}'")
+    skins = _skins_dir()
+    record = _skin_files.read_pending(skins, profile)
+    if not isinstance(record, dict) or str(record.get("name") or "") != name:
+        raise HTTPException(404, f"'{name}' is not awaiting an ack")
+    # A pre-read so "nothing matches" (404) stays distinct from "already acked"
+    # (200, acked false): `ack_pending` answers False for both, by design. A race
+    # between the two reads can only turn a first ack into a second — still 200.
+    with _http_refusals():
+        acked = _skin_files.ack_pending(skins, profile, name)
+    return {"ok": True, "acked": acked}

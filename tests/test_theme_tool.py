@@ -7,7 +7,9 @@ directory with ``tmp_path`` + ``HERMES_HOME`` and calls the real handler.
 * the happy path lands the file, the index record and BOTH transports, with all 43
   editable keys authored in each palette and the file's `name` equal to its stem;
 * one test per refusal code, each asserting the code AND the field that caused it;
-* `apply: false` writes and reports not-applied (delivery itself is P3b);
+* `apply: false` writes and reports not-applied;
+* `apply: true` with no session id records the pending delivery and reports
+  `"pending"` (the emit and the ack themselves are `tests/test_delivery.py`);
 * `in_place` snapshots the original once, never overwrites it, and the snapshot reads
   back as the original skin — which is what makes `revert` possible;
 * a category that matches nothing is written uncategorised with a real suggestion;
@@ -19,9 +21,11 @@ Run with: unset PYTHONPATH && python -m pytest tests/test_theme_tool.py -q
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -58,10 +62,16 @@ class FakeContext:
 
 
 def _home(tmp_path: Path, monkeypatch) -> Path:
-    """A Hermes home with a skins directory, resolvable by the store."""
+    """A Hermes home with a skins directory, resolvable by the store.
+
+    The profile pins are cleared so the pending record's key is this temp home's
+    own ("default"), whatever launcher started the test run.
+    """
     home = tmp_path / "home"
     (home / "skins").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
     return home
 
 
@@ -70,13 +80,21 @@ def _call(**overrides):
     return chroma_theme(args)
 
 
+def _decode(raw: str, what: str):
+    """Parse a JSON body this test produced; when it is not JSON, show the body."""
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise AssertionError(f"{what} is not JSON: {raw[:400]!r}") from exc
+
+
 def _skin(home: Path, name: str) -> dict:
     return read_skin_yaml((home / "skins" / f"{name}.yaml").read_text(encoding="utf-8"))
 
 
 def _index(home: Path) -> dict:
     raw = (home / "skins" / chroma_store.SIDECAR_DIRNAME / chroma_store.INDEX_FILENAME)
-    return json.loads(raw.read_text(encoding="utf-8"))
+    return _decode(raw.read_text(encoding="utf-8"), str(raw))
 
 
 # --- registration ----------------------------------------------------------
@@ -130,7 +148,7 @@ def test_the_happy_path_writes_the_file_record_and_both_transports(tmp_path, mon
     assert Path(result["path"]) == (home / "skins" / "alpine-morning.yaml").resolve()
     assert isinstance(result["corrections"], list)
     # The whole returned contract is JSON: no Path, no tuple, no set.
-    assert json.loads(json.dumps(result)) == result
+    assert _decode(json.dumps(result), "the result") == result
 
     skin = _skin(home, "alpine-morning")
     assert skin["name"] == "alpine-morning"          # the file's name IS its stem
@@ -168,20 +186,31 @@ def test_apply_false_writes_and_does_not_apply(tmp_path, monkeypatch):
     assert result["ok"] is True
     assert result["applied"] is False
     assert result["delivery"] == "skipped"
+    assert result["pending"] is False
     assert (home / "skins" / "alpine-morning.yaml").is_file()
+    assert not (home / "skins" / ".chroma" / "pending.json").exists(), (
+        "apply: false must not leave a delivery the pane will try to take"
+    )
 
 
-def test_apply_true_reports_the_deferred_seam_honestly(tmp_path, monkeypatch):
+def test_apply_true_records_the_pending_delivery_without_a_session(tmp_path, monkeypatch):
     home = _home(tmp_path, monkeypatch)
 
     result = _call()
 
     assert result["ok"] is True
     assert (home / "skins" / "alpine-morning.yaml").is_file()
-    # P3a writes; it does not paint. Claiming `applied: true` here would be the exact
-    # lie plan §5 warns about, so the seam says so out loud.
-    assert result["delivery"] == "deferred"
+    # No session id, so there is nothing to emit to — but the delivery is real and
+    # waiting in the sidecar, and `applied` still says nothing was painted: only the
+    # pane's ack claims that (plan §5).
+    assert result["delivery"] == "pending"
+    assert result["pending"] is True
     assert result["applied"] is False
+    record = _decode(
+        (home / "skins" / ".chroma" / "pending.json").read_text(encoding="utf-8"),
+        "pending.json",
+    )["profiles"]["default"]
+    assert record["name"] == "alpine-morning" and record["acked"] is False
 
 
 def test_the_record_says_the_agent_wrote_it(tmp_path, monkeypatch):
@@ -306,9 +335,7 @@ def test_the_core_pack_is_refused_rather_than_written(tmp_path, monkeypatch):
 
 # --- in place --------------------------------------------------------------
 
-def test_in_place_snapshots_once_and_the_snapshot_reads_back_as_the_original(
-    tmp_path, monkeypatch
-):
+def test_in_place_snapshots_once_and_the_snapshot_reads_back_as_the_original(tmp_path, monkeypatch):
     home = _home(tmp_path, monkeypatch)
     skins = home / "skins"
     shutil.copyfile(SHIPPED, skins / "alabaster.yaml")   # a copy of a shipped skin
@@ -411,17 +438,25 @@ def test_the_adapter_returns_json_text_not_a_dict(tmp_path, monkeypatch):
     raw = chroma_tools.handle_theme({"name": LABEL, **SEEDS})
 
     assert isinstance(raw, str), "the registry rejects a dict result (registry.py:1059)"
-    payload = json.loads(raw)
+    payload = _decode(raw, "the tool's answer")
     assert payload["ok"] is True
     assert payload["name"] == "alpine-morning"
 
 
 # --- the copied vocabulary cannot drift ------------------------------------
 
-def test_the_category_ids_still_match_the_backend():
-    from chroma.dashboard import plugin_api
+def _backend_constant(name: str):
+    """Read a constant off the backend by PATH: `chroma/dashboard/` has no `__init__.py`."""
+    path = ROOT / "chroma" / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("chroma_plugin_api_vocabulary", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return getattr(module, name)
 
-    assert chroma_tools.BUILTIN_CATEGORY_IDS == plugin_api.BUILTIN_CATEGORY_IDS
+
+def test_the_category_ids_still_match_the_backend():
+    assert chroma_tools.BUILTIN_CATEGORY_IDS == _backend_constant("BUILTIN_CATEGORY_IDS")
 
 
 def test_the_packs_still_match_the_shipped_catalogue():
