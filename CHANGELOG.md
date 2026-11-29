@@ -17,6 +17,11 @@ Notable changes to Chroma are documented here. This project uses
   resolved skins directory, whether it exists, and never raises.
 - **A `chroma-design` skill** registered by the plugin, so the agent that
   authors a theme reads the same rules a human does.
+- **A palette engine the agent half can import.** `chroma/palette.py` converts
+  hex to OKLab/OKLCH, measures contrast against a floor, and walks a lightness
+  path to derive a token from two seeds — standard library only. Parity with
+  the desktop's `color.ts` is pinned by a node fixture the test runs: 200 seeds,
+  worst ΔL 2.2e-16, zero hex mismatches.
 
 ## [2.11.2] - 2026-11-29
 
