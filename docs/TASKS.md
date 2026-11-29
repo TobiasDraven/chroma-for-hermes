@@ -178,3 +178,20 @@ confirmed: the first push of this change pinned both entries and CI failed with
 `STALE PIN ... this finding is no longer reported`. Pinning an artefact of a dirty
 tree teaches the gate to expect something that never happens in CI.
 
+
+## `style-drift` after a second local scan — a stale `.rigour/` baseline
+
+**What happens.** `@rigour-labs/cli@6.4.4` keeps its learned baseline in `.rigour/`
+inside the tree. A FIRST scan of a clean checkout reports the pinned 21 findings. A
+SECOND scan in the same tree, without deleting `.rigour/` first, reported 30: nine
+extra `style-drift` entries on files nobody had touched (`scripts/make-pastel-skins.py`,
+`tests/test_load.py`, `scripts/regenerate.py` …) plus a widened `file-size` list.
+
+**Why it matters.** It reads exactly like nine new defects, and a hand that believes it
+will start "fixing" files that are already correct.
+
+**The rule.** Delete `.rigour/`, `rigour-report.json` and `rigour-fix-packet.json`
+before every local measurement — the CI job does exactly this and rejects the run if
+the tree is dirty afterwards. Measured that way at `1244095` and at `b04a025`: 21
+findings, all in the pin, PASS. The same class as the `logic-drift` artefact recorded
+above; like it, **not** added to the pin.
