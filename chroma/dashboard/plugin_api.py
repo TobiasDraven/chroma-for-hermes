@@ -341,7 +341,7 @@ def _sweep_skin_everywhere(name: str, record: dict[str, Any] | None, stamp: str)
                     500, _safe_error(exc, f"could not move {path.name} to the trash")
                 ) from exc
 
-    with _OVERRIDES_LOCK:
+    with _overrides_lock():
         try:
             overrides = _read_overrides_for_update()
         except IndexUnreadableError as exc:
@@ -677,6 +677,8 @@ BUILTIN_CATEGORY_IDS: tuple[str, ...] = (
     "persimmon", "apricot", "amber", "gold", "lemon", "fern",
     "teal", "cobalt", "indigo", "violet", "rose", "neutral",
 )
+
+MAX_CATEGORY_ORDER_IDS = 500  # a shelf count, not a bulk API; bounds the work done under the lock
 
 CORE_NAMES = frozenset(
     {
@@ -1671,6 +1673,7 @@ _OVERRIDES_FILENAME = "overrides.json"
 # that only SHOW it stay lenient (GET /overrides); anything that WRITES goes
 # strict. Whole read-modify-write under one lock, for the same reason as the index.
 _OVERRIDES_LOCK = threading.Lock()
+_OVERRIDES_LOCK_FILENAME = "chroma-overrides.lock"  # beside it, across instances
 
 
 def _overrides_path() -> Path:
@@ -1718,6 +1721,24 @@ def _read_overrides_for_update() -> dict[str, Any]:
 
 def _write_overrides(overrides: dict[str, Any]) -> None:
     _atomic_write_text(_overrides_path(), json.dumps(overrides, indent=2, sort_keys=True) + "\n")
+
+
+@contextlib.contextmanager
+def _overrides_lock():
+    """The single guard for every overrides mutation: threads AND instances.
+
+    The same two-level discipline as `_index_lock` and `_categories_lock`, for the
+    same defect: a threading lock orders threads inside one module object, but two
+    module objects can still interleave a read-modify-write of this file and lose
+    an override the user made. The file lock is taken only by writers; reads that
+    only display overrides stay lenient and lock-free.
+    """
+    with _OVERRIDES_LOCK:
+        fd = _acquire_file_lock(_overrides_path().with_name(_OVERRIDES_LOCK_FILENAME))
+        try:
+            yield
+        finally:
+            _release_index_file_lock(fd)
 
 
 _CATEGORIES_FILENAME = "categories.json"
@@ -2373,7 +2394,16 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
             if isinstance(existing.get("light_colors"), dict)
             else base_colors
         )
-        base_dark = existing.get("dark_colors") if isinstance(existing.get("dark_colors"), dict) else {}
+        # Symmetric with `base_light` above and with what `get_skin` DISPLAYS: a
+        # skin with one palette shows `colors` in both modes, so a light-only save
+        # must not leave dark behind as an empty map — `get_skin` would then show
+        # the edited light palette as dark, and the user's dark mode would move
+        # without an instruction.
+        base_dark = (
+            existing.get("dark_colors")
+            if isinstance(existing.get("dark_colors"), dict)
+            else base_colors
+        )
         merged_light = {**base_light, **light}
         merged_dark = {**base_dark, **dark}
         # A font-only save still has to land in the file. Merge over the stored
@@ -2502,7 +2532,7 @@ def put_override(scene: str, req: OverrideRequest) -> dict[str, Any]:
     if not light and not dark and not typography:
         raise HTTPException(400, "an override must change at least one role or font")
 
-    with _OVERRIDES_LOCK:
+    with _overrides_lock():
         try:
             overrides = _read_overrides_for_update()
         except IndexUnreadableError as exc:
@@ -2589,7 +2619,7 @@ def delete_override(scene: str) -> dict[str, Any]:
     if _is_unsafe_name(clean):
         raise HTTPException(400, "scene name must be a slug (lower-case, hyphens)")
 
-    with _OVERRIDES_LOCK:
+    with _overrides_lock():
         try:
             overrides = _read_overrides_for_update()
         except IndexUnreadableError as exc:
@@ -2706,6 +2736,16 @@ def rename_category(cat_id: str, req: CategoryRenameRequest) -> dict[str, Any]:
     return {"ok": True, "id": key, "title": title}
 
 
+def _first_duplicate(values: list[str]) -> str | None:
+    """The first value that appears twice, in linear time. None when all are unique."""
+    seen: set[str] = set()
+    for value in values:
+        if value in seen:
+            return value
+        seen.add(value)
+    return None
+
+
 @router.put("/categories/order")
 def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
     """Rewrite `order` densely for EVERY user category, in the given order.
@@ -2717,6 +2757,12 @@ def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
     # stored id it disagrees with (`my_cat` -> `my-cat`), and reorder would then refuse
     # a list the pane had just read from GET /categories.
     ids = [(value or "").strip() for value in req.ids]
+    if len(ids) > MAX_CATEGORY_ORDER_IDS:
+        raise HTTPException(
+            400,
+            f"'ids' names {len(ids)} categories; at most {MAX_CATEGORY_ORDER_IDS} are accepted "
+            "(a shelf list, not a bulk import)",
+        )
     if not ids:
         raise HTTPException(400, "'ids' must name every user category")
     for cid in ids:
@@ -2724,8 +2770,8 @@ def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
             raise HTTPException(400, "every entry in 'ids' must be a category id")
         if cid in BUILTIN_CATEGORY_IDS:
             raise HTTPException(409, f"'{cid}' is a built-in category and cannot be reordered")
-    if len(ids) != len(set(ids)):
-        duplicate = next(cid for cid in ids if ids.count(cid) > 1)
+    duplicate = _first_duplicate(ids)
+    if duplicate is not None:
         raise HTTPException(400, f"'{duplicate}' appears more than once in 'ids'")
 
     with _categories_lock():
@@ -2735,8 +2781,8 @@ def reorder_categories(req: CategoryOrderRequest) -> dict[str, Any]:
             raise _category_error(exc) from exc
         known = _known_category_ids(categories)
         ids = [_resolve_category_id(value, known) for value in ids]
-        if len(ids) != len(set(ids)):
-            duplicate = next(cid for cid in ids if ids.count(cid) > 1)
+        duplicate = _first_duplicate(ids)
+        if duplicate is not None:
             raise HTTPException(400, f"'{duplicate}' appears more than once in 'ids'")
         given = set(ids)
         unknown = sorted(given - known)
@@ -4021,6 +4067,32 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
     logger.info("deleted pack %s (withSkins=%s, removed %d)", clean, withSkins, len(removed))
     return {"ok": True, "slug": clean, "removedSkins": removed}
 
+_TRASH_STAMP_RE = re.compile(r"-(\d{8}-\d{6}-\d{6})$")
+
+
+def _trashed_at(path: Path) -> float:
+    """When this file entered the trash, in epoch seconds.
+
+    The trash name carries the moment of trashing (`<name>-YYYYmmdd-HHMMSS-micro`),
+    and the mover uses `os.replace`, which preserves the SOURCE mtime. Reading
+    `st_mtime` therefore ages a freshly trashed old skin by its whole life and
+    purges it immediately. Prefer the stamp in the name; fall back to mtime only
+    for entries whose name carries no stamp (a hand-placed file).
+    """
+    match = _TRASH_STAMP_RE.search(path.stem)
+    if match:
+        try:
+            stamped = datetime.strptime(match.group(1), "%Y%m%d-%H%M%S-%f")
+        except ValueError:
+            stamped = None
+        if stamped is not None:
+            return stamped.replace(tzinfo=timezone.utc).timestamp()
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 @router.post("/trash/purge")
 def purge_trash(retention_days: int = TRASH_RETENTION_DAYS) -> dict[str, Any]:
     # A negative retention makes every file older than the future cutoff, so a
@@ -4040,7 +4112,7 @@ def purge_trash(retention_days: int = TRASH_RETENTION_DAYS) -> dict[str, Any]:
         if not path.is_file():
             continue
         try:
-            if path.stat().st_mtime < cutoff:
+            if _trashed_at(path) < cutoff:
                 path.unlink()
                 removed += 1
         except OSError as exc:

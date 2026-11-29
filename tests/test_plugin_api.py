@@ -2789,5 +2789,78 @@ class ReconciliationReadTests(BackendTestCase):
         self.assertEqual(row["gateway"], {}, "a skin with no file has no applicable transports")
 
 
+class WaveBRegressionTests(PackTestCase):
+    """Wave B: four verified defects in the dashboard backend."""
+
+    def test_purge_keeps_a_skin_trashed_today_even_when_its_file_is_ancient(self):
+        self._import("ancient")
+        source = Path(self.home) / "skins" / "ancient.yaml"
+        ancient = time.time() - 400 * 86400
+        os.utime(source, (ancient, ancient))
+        trashed = Path(self.api.delete_skin("ancient")["trashed"])
+
+        result = self.api.purge_trash(30)
+
+        self.assertEqual(result["removed"], 0)
+        self.assertTrue(trashed.is_file(), "a skin trashed today must survive the retention window")
+        self.assertAlmostEqual(
+            trashed.stat().st_mtime, ancient, delta=2,
+            msg="os.replace preserved the source mtime: the name stamp, not st_mtime, must decide",
+        )
+
+    def test_the_override_writer_takes_the_shared_file_lock(self):
+        self._seed_scene("nous")
+        original = self.api._acquire_file_lock
+        recorded = []
+
+        def recording_acquire(path):
+            recorded.append(Path(path).name)
+            return original(path)
+
+        self.api._acquire_file_lock = recording_acquire
+        try:
+            self.api.put_override(
+                "nous", self.api.OverrideRequest(light={"ui_accent": "#123456"})
+            )
+        finally:
+            self.api._acquire_file_lock = original
+        self.assertIn("chroma-overrides.lock", recorded)
+
+    def test_a_light_only_save_does_not_move_the_dark_palette(self):
+        # A distinct authored accent: the default import theme already uses
+        # #ff0000, so saving that value would prove nothing about a moved dark.
+        self._import(
+            "one-palette", theme={"colors": {"background": "#abcdef", "primary": "#00ff00"}}
+        )
+        before = self.api.get_skin("one-palette")
+        colors_before = before["dark"]
+        self.assertEqual(before["light"], colors_before, "one palette displays in both modes")
+
+        response = self._client().put("/skins/one-palette", json={"light": {"ui_accent": "#ff0000"}})
+        self.assertEqual(response.status_code, 200, response.text)
+
+        after = self.api.get_skin("one-palette")
+        self.assertEqual(after["dark"], colors_before)
+        self.assertEqual(after["light"]["ui_accent"], "#ff0000")
+
+    def test_order_refuses_more_ids_than_the_cap(self):
+        response = self._client().put(
+            "/categories/order", json={"ids": ["x%d" % i for i in range(501)]}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("at most", response.json()["detail"])
+
+    def test_order_still_names_a_duplicate_in_linear_form(self):
+        self.api.create_category(self.api.CategoryCreateRequest(id="alpha", title="Alpha"))
+        self.api.create_category(self.api.CategoryCreateRequest(id="beta", title="Beta"))
+
+        response = self._client().put(
+            "/categories/order", json={"ids": ["alpha", "alpha", "beta"]}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("alpha", response.json()["detail"])
+        self.assertEqual(self.api._first_duplicate(["beta", "alpha", "alpha"]), "alpha")
+
+
 if __name__ == "__main__":
     unittest.main()
