@@ -209,7 +209,7 @@ Five CODE-CORE specialists (basic tier) reviewed the backend AFTER the two adver
 | 7 | 500s can follow a committed write | **accepted, not fixed** | every such path names what committed and what did not, and `put_skin` rolls the file back on a failed index write. The message is the contract. |
 | 8 | `GET` paths repair ownership records | **accepted, not fixed** | `_ensure_owned_pairs` writes on a read path. It is idempotent and its failure is non-fatal; making it lazy is a design change, not a fix. |
 | 9 | No `fsync` before `os.replace` | **accepted, not fixed** | a power cut can lose the last write on any platform that does not journal. Out of scope for a theme editor; named so it is not a surprise. |
-| 10 | No bound on `label` / `description` / category `title` | **REAL, deferred to Wave C** | confirmed: no length check exists anywhere. A bundle can carry a multi-megabyte description into the YAML, the index and the pane. |
+| 10 | No bound on `label` / `description` / category `title` | **REAL — fixed in Wave C, `7bf325a`** | confirmed: no length check existed anywhere. A bundle could carry a multi-megabyte description into the YAML, the index and the pane. Wave C found two more unbounded sites the review missed (`duplicate_skin`'s label, a bundle's category title). |
 
 Five tests, one per fix (T1-T5 in `WaveBRegressionTests`), each proven to fail first: with `plugin_api.py` reverted they are **5 failed / 0 passed**. File totals **211 passed, 6 subtests**.
 
@@ -231,6 +231,42 @@ A second CODE-CORE round reviewed the pane fix as a diff. Its sharpest finding w
 
 Three tests (T6-T8 in `pane-high-defects.test.mjs`), each proven to fail first: **3 failed / 0 passed** against the pre-fix build. Suite **345/345**. `regenerate.py` is idempotent and `plugin.js` is exactly what the template generates (sha256 77cdf23d, re-run stable).
 
-## Note on the two lane dispatches
+## Wave C — display-string bounds, 2026-11-29 — LANDED `7bf325a`
 
-Both waves' code was correct, and both wrappers reported `FAILED` for one reason: I set `OC_EXPECT="REPORT"`, a phrase rather than a deliverable path, so the wrapper's own check failed after the work had landed. The lesson is in the skills: `OC_EXPECT` takes a path that must exist, never a word. Every claim in this section was re-verified by me after the wrapper's failure, and none of the work was taken on the lane's report.
+Wave B's finding 10, carried into its own wave because it is a contract change, not a
+fix. One helper (`_bounded_text`) now refuses by name before the write at nine
+boundaries: category create, category rename, `put_skin`'s label and description,
+`import_skin`, `duplicate_skin`'s label, every skin label and description in a bundle,
+and every category title a bundle carries.
+
+The lane was briefed on five sites and found the other two itself, reporting them
+rather than silently expanding its brief: `duplicate_skin`'s label reaches the skin
+file, the transport label and the index with no bound, and `_bundle_category_records`
+let a category `title` of any length into the categories store while
+`_validate_bundle_categories` checked ids only. Both are the same defect as the five,
+so both are fixed here rather than filed.
+
+Refusal, never truncation: a truncated label would show the user a name they never
+chose. `MAX_TITLE_CHARS = 80` for a title or label, `MAX_DESCRIPTION_CHARS = 600` for
+a description, both asserted by a test so a future hand that moves a limit must move
+the test and `docs/SPEC.md` with it. The bundle bounds run before the `dryRun`
+branch, so a preview refuses exactly what an import would refuse.
+
+Seven tests in `WaveCTextBoundTests`, each proven to fail first: with `plugin_api.py`
+reverted they are **7 failed / 0 passed**. Suite **356 passed**, node **345/345**.
+
+The same commit closes the one finding CI reported in 2.11.1: `promise-safety |
+json.loads() without try/except` in the restart acceptance test, which would have
+died with a bare `JSONDecodeError` instead of showing what the child said. Measured
+with the pinned `@rigour-labs/cli@6.4.4` on a clean checkout: **21 findings, all in
+the pin, PASS** — a measurement the local CLI 7.0.14 could never make, which is why
+the two disagreed in the first place.
+
+## Note on the three lane dispatches
+
+Every wave's code was correct, and every wrapper reported `FAILED` for one reason: I
+set `OC_EXPECT="REPORT"`, a phrase rather than a deliverable path, so the wrapper's
+own check failed after the work had landed. The lesson is in the skills: `OC_EXPECT`
+takes a path that must exist, never a word. Every claim in this section was
+re-verified by me after the wrapper's failure, and none of the work was taken on the
+lane's report.
