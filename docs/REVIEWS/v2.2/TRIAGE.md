@@ -62,9 +62,10 @@ tell which is which.
 | Batch | Scope | State | Evidence |
 |---|---|---|---|
 | B2a | R4 (7) + R5 (6) frontend | **LANDED `20f9cc2`** | node --test 316/316; plugin.js regenerated, byte-stable on re-run, sha256 1b03e73c; check-package 433; check-packs OK; validate chroma passes |
-| B1a-1 | R1 + R3 identity/validation (7) | riding | — |
-| B4 | R6 docs (11) + GET /schema | riding | — |
-| B1a-2 | R2 atomicity (index write, cross-process lock, sidecar sweep) | queued behind B1a-1 | — |
+| B1a-1 | R1 + R3 identity/validation (7) | **LANDED `65a0c5a`** | pytest 289 passed / 4 skipped / 0 failed; each new case failed on the previous HEAD for the expected reason |
+| B4 | R6 docs (11) + GET /schema | **LANDED `30d0e7e`** | every claim re-read against the code; `resolved` verified at `B:3139`, tag v2.10.2 = `c4c2382` |
+| B1a-2 | R2 atomicity (index write, cross-instance lock, sidecar sweep) | riding | — |
+| Contract | one contract, one home (`docs/AGENT-CONTRACT.md`) | **LANDED `afe556c`** | root files are 11- and 15-line pointers; the unique paragraphs were diffed across with line endings stripped before the collapse |
 | Stage 3 | category PATCH + reorder, one owner | queued behind B1a-2 | — |
 | B3 | gates: build currency, pin delta, KEEP/ADD/DROP | queued last | R7 names the delta |
 
@@ -76,3 +77,18 @@ Verified by me, not taken from the lane's report:
   pane permanently refusing to refresh (the bug a naive `useRef(true)` + cleanup would create).
 - `listOwnedSkins(alive)` keeps its old signature: a caller that passes nothing still works.
 - The regenerate claim is true: my own run produced the same sha256 the lane reported.
+
+### What I verified by hand before accepting each batch
+
+- **B2a:** `groupImportPlan` reads `preview.skins` and seeds a rename from `resolved`; the backend
+  answers exactly `{name, status, resolved}` with `resolved = _free_slug(...)` on a collision
+  (`B:3138-3139`). The mount ref re-arms at the top of the effect, so a StrictMode remount still
+  refreshes. `regenerate.py` reproduced the lane's sha256 independently.
+- **B1a-1:** zero raw `str(exc)` remain in a response body, and the 35 `_safe_error` sites log with
+  a traceback. `_refuse_derived_name` runs on creation only, and lookup/delete/export/rename-source
+  pass `allow_derived=True`, so a skin written before the rule stays addressable. The allocator's
+  suffix now comes out of the 64-char budget, and every candidate passes the full guard.
+- **B4:** historical records were ANNOTATED, not rewritten — `RELEASE-2.6.0.md` keeps its measured
+  result and gains one sentence saying the command form is current while the 2.6.0 run was taken at
+  the root; `DECISIONS.md` §11 is marked superseded with the date and the reason. That is the right
+  shape for a record.

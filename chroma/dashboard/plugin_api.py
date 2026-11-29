@@ -14,17 +14,23 @@ cssColorToHex / tweakcnColors pipeline, so both produce the same palette.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import os
+if os.name == "nt":  # stdlib only, on both platforms
+    import msvcrt
+else:  # pragma: no cover - exercised on POSIX hosts
+    import fcntl
 
 HERMES_HOME: Path | None = None
 """An explicit override for <hermes home>.
@@ -157,20 +163,22 @@ SIDECAR_DIRNAME = ".chroma"
 INDEX_FILENAME = "index.json"
 TRASH_DIRNAME = "_trash"
 
-# Concurrency model, established from the host source, not assumed:
-#   * `hermes_cli/web_server_dashboard.py::_mount_one_plugin_api` mounts this
-#     router with `app.include_router(...)` — in-process, on the single
-#     `hermes_cli.web_server.app`.
-#   * `web_server.py` drives one `uvicorn.Server` with no `workers=`, so there is
-#     exactly ONE process; the host itself serialises with `threading.Lock`
-#     (`_plugin_api_mount_lock`).
-#   * every endpoint here is a sync `def`, so Starlette runs it via
-#     `run_in_threadpool` — concurrent requests are THREADS in that one process.
-# A `threading.Lock` is therefore the correct primitive (a file lock or an
-# asyncio lock would be wrong: separate processes / not our event loop).
+# Concurrency model, established from the host source AND from the two instance
+# objects this file actually has:
+#   * `hermes_cli/web_server_dashboard.py` mounts this router BY PATH, while the
+#     agent imports the same file as a package module. Two module objects mean
+#     two `_INDEX_LOCK` objects and one index file; a threading lock alone cannot
+#     order them (R2-02, reproduced with two concurrent forks).
+#   * Inside one module instance every endpoint is a sync `def`, so Starlette
+#     runs it via `run_in_threadpool`: concurrent requests are THREADS.
+# So `_index_lock()` below takes the thread lock FIRST and a stdlib file lock
+# SECOND, and every mutating site uses that one context manager. Reads that
+# tolerate a missing file never take either lock.
 # It guards the whole read-modify-write of the index, because the loss happens
 # between the read and the write, not inside either one.
-_INDEX_LOCK = threading.Lock()
+_INDEX_LOCK = threading.Lock()          # threads inside one module instance
+_INDEX_LOCK_FILENAME = "chroma-atomic.lock"  # one file, across instances/processes
+_INDEX_LOCK_WAIT_SECONDS = 5.0
 
 
 class IndexUnreadableError(RuntimeError):
@@ -304,6 +312,69 @@ def _trash_skin_group(
     return moves
 
 
+def _sweep_skin_everywhere(name: str, record: dict[str, Any] | None, stamp: str) -> None:
+    """Remove every trace of `name` from the sidecar stores and top-level files.
+
+    Shapes verified at source, not guessed: `overrides.json` is one JSON object
+    KEYED BY SCENE SLUG; each `packs/<slug>.json` holds a `members` LIST of skin
+    names; the index's `gateway` map mints `<name>-light`/`<name>-dark`; and an
+    override's mode transports are `theme-picker-<name>-<mode>.yaml`.
+
+    This is the ONE owner of a skin's footprint. Callers invoke it only AFTER
+    they have moved or trashed the skin, so a failed write here cannot leave an
+    owned record pointing at a half-swept set of files. Everything moved goes to
+    the same trash batch (`stamp`); nothing is silently unlinked. An emptied pack
+    record is kept — whether to remove the pack is the user's decision.
+    """
+    # The caller's journal has already trashed the main file and its known
+    # companions. This second pass catches gateway aliases and, on rename, the
+    # old name's transports that the fixed -light/-dark move cannot see.
+    _trash_skin_group(name, stamp, record)
+    for mode in EDITOR_MODES:
+        path = _transport_path(name, mode)
+        if path.is_file():
+            try:
+                os.replace(path, _trash_dir() / f"{path.stem}-{stamp}.yaml")
+            except OSError as exc:
+                raise HTTPException(
+                    500, _safe_error(exc, f"could not move {path.name} to the trash")
+                ) from exc
+
+    with _OVERRIDES_LOCK:
+        try:
+            overrides = _read_overrides_for_update()
+        except IndexUnreadableError as exc:
+            raise _index_error(exc) from exc
+        if name in overrides:
+            overrides.pop(name, None)
+            try:
+                _write_overrides(overrides)
+            except OSError as exc:
+                raise HTTPException(
+                    500,
+                    _safe_error(exc, "could not sweep the override record; retry in a moment"),
+                ) from exc
+
+    for path in sorted(_packs_dir().glob("*.json")):
+        try:
+            pack = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.warning("chroma: could not sweep pack %s: %s", path.name, exc)
+            continue
+        if not isinstance(pack, dict):
+            continue
+        members = pack.get("members")
+        if not isinstance(members, list) or name not in members:
+            continue
+        pack["members"] = [member for member in members if member != name]
+        try:
+            _atomic_write_text(path, json.dumps(pack, indent=2, sort_keys=True) + "\n")
+        except OSError as exc:
+            raise HTTPException(
+                500, _safe_error(exc, f"could not update pack {path.name}; retry in a moment")
+            ) from exc
+
+
 def _read_index() -> dict[str, Any]:
     """Return the provenance index for READ-ONLY use, or an empty one if it is
     missing or corrupt.
@@ -405,6 +476,71 @@ def _safe_error(exc: BaseException, action: str) -> str:
     return action
 
 
+def _lock_one_byte(fd: int) -> None:
+    """One non-blocking byte lock, stdlib-only on either platform."""
+    if os.name == "nt":
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - exercised on POSIX hosts
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_one_byte(fd: int) -> None:
+    if os.name == "nt":
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:  # pragma: no cover - exercised on POSIX hosts
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _acquire_index_file_lock() -> int:
+    """Open the lock file beside the index and wait, bounded, for one byte lock.
+
+    The wait is short on purpose: a lock held by a dead process is released by
+    the OS when its handle closes, and a live one is not worth hanging a request.
+    A timeout is a retryable refusal, never a 500 carrying a filesystem path.
+    """
+    path = _index_path().with_name(_INDEX_LOCK_FILENAME)
+    retry = "the skin store is busy; retry in a moment"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise HTTPException(503, _safe_error(exc, retry)) from exc
+    deadline = time.monotonic() + _INDEX_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            _lock_one_byte(fd)
+            return fd
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise HTTPException(503, _safe_error(exc, retry)) from exc
+            time.sleep(0.05)
+
+
+def _release_index_file_lock(fd: int) -> None:
+    try:
+        _unlock_one_byte(fd)
+    except OSError:
+        pass  # the close below releases it on every supported platform
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _index_lock():
+    """The single guard for every index mutation: threads AND module instances.
+
+    The thread lock stays inside: a file lock orders processes and independent
+    module objects, a threading lock orders threads that share one object. The
+    file lock is taken only by mutating routes; read-only views never call this.
+    """
+    with _INDEX_LOCK:
+        fd = _acquire_index_file_lock()
+        try:
+            yield
+        finally:
+            _release_index_file_lock(fd)
+
+
 router = APIRouter()
 
 
@@ -464,7 +600,11 @@ def list_chroma_skins() -> dict[str, Any]:
                 "owned": True,
                 "cliCapable": present,
                 "missing": not present,
-                "gateway": record.get("gateway") or _derive_gateway(name, skins_dir),
+                # A record whose file is gone has no APPLICABLE transports: the
+                # gateway map is a stale crash remnant, not a skin the pane may
+                # resolve. Keep the record visible as `missing`, but never offer
+                # names that point at a skin that cannot be opened.
+                "gateway": (record.get("gateway") or _derive_gateway(name, skins_dir)) if present else {},
             }
         )
         seen.add(name)
@@ -797,7 +937,7 @@ def import_skin(req: ImportRequest) -> dict[str, Any]:
     # the entry is lost BETWEEN the read and the write, so locking either half
     # alone fixes nothing (B1). Two concurrent imports each read the same base and
     # the second overwrites the first's entry with no error at all.
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -1095,7 +1235,7 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
 
     # One lock across the read and the write: the record we pop must come from the
     # same index we write back, or a concurrent import's entry vanishes (B1).
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -1129,6 +1269,7 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
                         f"{note or 'the files were restored'}",
                     ),
                 ) from exc
+            _sweep_skin_everywhere(clean, record, stamp)
             _invalidate_owned_pairs_cache()
             return {
                 "ok": True, "name": clean, "deleted": False,
@@ -1156,6 +1297,7 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
             # would list two fake orphans where one skin was deleted.
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
             moves = _trash_skin_group(clean, stamp)
+            _sweep_skin_everywhere(clean, None, stamp)
             _invalidate_owned_pairs_cache()
 
             logger.info("trashed unindexed skin %s -> %s", target, moves[0][1] if moves else "")
@@ -1187,6 +1329,7 @@ def delete_skin(name: str, active: str = "", force: bool = False) -> dict[str, A
                     f"be updated; {note or 'the files were restored'}",
                 ),
             ) from exc
+        _sweep_skin_everywhere(clean, record, stamp)
         _invalidate_owned_pairs_cache()
 
     trashed = _trash_dir() / f"{clean}-{stamp}.yaml"
@@ -1218,7 +1361,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
     # Whole read-modify-write under one lock, and a failed index write rolls the
     # rename back so the skin is never left under a name the index does not know
     # (B1, B6).
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -1240,6 +1383,7 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
         # Read it through the guarded reader: a file that is not UTF-8 is named
         # here, before anything moves, rather than crashing the endpoint.
         original_text = _read_skin_text(src)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
 
         # Move first, then the identity fields, then the index. Every move goes
         # into one journal: a failure anywhere rolls the whole rename back.
@@ -1328,6 +1472,11 @@ def rename_skin(req: RenameRequest) -> dict[str, Any]:
                     f"{rolled}. Fix free space or permissions and retry",
                 ),
             ) from exc
+        # Rename is two sweeps with DIFFERENT intent. Only the OLD name loses its
+        # footprint: pack membership, override record and any gateway alias
+        # transports that the fixed -light/-dark move never sees. The NEW name
+        # inherits none of it — nothing copies or re-adds the old footprint.
+        _sweep_skin_everywhere(source, record, stamp)
         _invalidate_owned_pairs_cache()
 
     was_active = (req.active or "").strip().lower() == source
@@ -2088,7 +2237,7 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
 
     target = _skins_dir() / f"{clean}.yaml"
 
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -2597,7 +2746,7 @@ def duplicate_skin(req: DuplicateRequest) -> dict[str, Any]:
 
     label = (req.label or "").strip()
 
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -2877,13 +3026,21 @@ def _invalidate_owned_pairs_cache() -> None:
 
 def _ensure_owned_pairs() -> None:
     global _ENSURE_OWNED_PAIRS_RAN
-    with _INDEX_LOCK:
+    with _index_lock():
         if _ENSURE_OWNED_PAIRS_RAN:
             return
         _ENSURE_OWNED_PAIRS_RAN = True
         try:
-            index = _read_index()
+            try:
+                index = _read_index_for_update()
+            except IndexUnreadableError as exc:
+                # A repair must never destroy the record it repairs. The lenient
+                # read would turn a corrupt file into {} and this write would then
+                # make that loss permanent, silently and without a quarantine.
+                logger.error("chroma: refusing to repair the unreadable index at %s: %s", exc.path, exc)
+                return
             skins_dir = _skins_dir()
+            changed = False
             for name, meta in list(index.items()):
                 record = meta if isinstance(meta, dict) else {}
                 path = skins_dir / f"{name}.yaml"
@@ -2895,6 +3052,7 @@ def _ensure_owned_pairs() -> None:
                     continue
                 if not (skins_dir / f"{name}-light.yaml").is_file() or not (skins_dir / f"{name}-dark.yaml").is_file():
                     _mint_owned_pair(name, light, dark, record.get("label") or name)
+                    changed = True
                 gw = {}
                 if light:
                     gw["light"] = f"{name}-light"
@@ -2903,14 +3061,16 @@ def _ensure_owned_pairs() -> None:
                 if gw and record.get("gateway") != gw:
                     record["gateway"] = gw
                     index[name] = record
-            try:
-                _write_index(index)
-            except OSError as exc:
-                # The transports are on disk and correct; only the bookkeeping
-                # missed. Log it so a repair that keeps failing is visible, and
-                # let the next process try again rather than marking the repair
-                # done on a write that never landed.
-                logger.warning("chroma: could not record gateway names in the index: %s", exc)
+                    changed = True
+            if changed:
+                try:
+                    _write_index(index)
+                except OSError as exc:
+                    # The transports are on disk and correct; only the bookkeeping
+                    # missed. Log it so a repair that keeps failing is visible, and
+                    # let the next process try again rather than marking the repair
+                    # done on a write that never landed.
+                    logger.warning("chroma: could not record gateway names in the index: %s", exc)
         except Exception as exc:
             logger.warning("chroma _ensure_owned_pairs failed: %s", exc)
         # mark ran regardless
@@ -3337,7 +3497,7 @@ def import_pack(req: PackImportRequest) -> dict[str, Any]:
         }
 
     # ---- confirm: one transaction against the index -----------------------
-    with _INDEX_LOCK:
+    with _index_lock():
         try:
             index = _read_index_for_update()
         except IndexUnreadableError as exc:
@@ -3517,7 +3677,7 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
 
     removed: list[str] = []
     if withSkins:
-        with _INDEX_LOCK:
+        with _index_lock():
             try:
                 index = _read_index_for_update()
             except IndexUnreadableError as exc:
@@ -3527,6 +3687,7 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
             # operation. Without the transports in this journal, a pack delete
             # left each member's `-light`/`-dark` files as fake orphans.
             trashed_members: list[tuple[Path, Path]] = []
+            swept: list[tuple[str, dict[str, Any], str]] = []
 
             def rollback_note() -> str:
                 unrestored = _restore_trashed_members(trashed_members)
@@ -3551,10 +3712,15 @@ def delete_pack(slug: str, withSkins: bool = False) -> dict[str, Any]:
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
                     moved = _trash_skin_group(member_name, stamp, record)
                     trashed_members.extend(moved)
+                    swept.append((member_name, record, stamp))
                     index.pop(member_name, None)
                     if any(source.name == f"{member_name}.yaml" for source, _ in moved):
                         removed.append(member_name)
                 _write_index(index)
+                # One sweep owner for the whole footprint: a trashed member must
+                # not remain in another pack, an override record or a transport.
+                for member_name, member_record, member_stamp in swept:
+                    _sweep_skin_everywhere(member_name, member_record, member_stamp)
             except HTTPException as exc:
                 note = rollback_note()
                 raise HTTPException(

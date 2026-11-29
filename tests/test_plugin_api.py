@@ -2092,5 +2092,207 @@ class TypographyOverrideTests(EditorTestCase):
         self.assertEqual(set(record["typography"]), {"fontSans"}, "an unset key is not recorded")
 
 
+class RepairAtomicityTests(BackendTestCase):
+    """R2-01: a read-only listing's repair must never launder a corrupt index."""
+
+    def test_a_corrupt_index_is_left_untouched_by_the_listing_repair(self):
+        path = self.api._index_path()
+        corrupt = '{"alpha": '
+        path.write_text(corrupt, encoding="utf-8")
+        skins = Path(self.home) / "skins"
+        (skins / "alpha.yaml").write_text(
+            self.api._dump_skin_yaml({
+                "name": "alpha",
+                "description": "Alpha",
+                "colors": {"background": "#101010"},
+                "light_colors": {"background": "#101010"},
+                "dark_colors": {"background": "#000000"},
+            }),
+            encoding="utf-8",
+        )
+        self.api._ENSURE_OWNED_PAIRS_RAN = False
+
+        with self.assertLogs(self.api.__name__, level="WARNING") as logs:
+            listing = self.api.list_chroma_skins()
+
+        self.assertEqual(path.read_text(encoding="utf-8"), corrupt, "the repair overwrote corrupt bytes")
+        self.assertTrue(any("ERROR" in line and "index.json" in line for line in logs.output), logs.output)
+        self.assertEqual([r["name"] for r in listing["skins"]], ["alpha"])
+        self.assertTrue(listing["skins"][0]["unindexed"])
+
+    def test_a_clean_repair_does_not_rewrite_an_unchanged_index(self):
+        skins = Path(self.home) / "skins"
+        skins.mkdir(parents=True, exist_ok=True)
+        (skins / "alpha.yaml").write_text(
+            self.api._dump_skin_yaml({
+                "name": "alpha",
+                "description": "Alpha",
+                "colors": {"background": "#101010"},
+                "light_colors": {"background": "#101010"},
+                "dark_colors": {"background": "#000000"},
+            }),
+            encoding="utf-8",
+        )
+        for mode in ("light", "dark"):
+            (skins / f"alpha-{mode}.yaml").write_text(f"name: 'alpha-{mode}'\n", encoding="utf-8")
+        self.api._write_index({
+            "alpha": {
+                "source": "chroma",
+                "label": "Alpha",
+                "gateway": {"light": "alpha-light", "dark": "alpha-dark"},
+            }
+        })
+        real_write = self.api._write_index
+        writes: list[dict] = []
+
+        def counting_write(index):
+            writes.append(index)
+            real_write(index)
+
+        self.api._write_index = counting_write
+        try:
+            self.api._ensure_owned_pairs()
+        finally:
+            self.api._write_index = real_write
+
+        self.assertEqual(writes, [], "a repair that changed nothing must not rewrite the index")
+
+
+class CrossInstanceLockTests(unittest.TestCase):
+    """R2-02: two module objects from ONE file share the index but not a threading lock.
+
+    The dashboard mounts this file by path under one module name and the agent can
+    import the same file as a package module under another. Both writers must be
+    kept out of each other's read-modify-write, or one fork silently overwrites
+    the other. The two mutations below are real route calls, not mocks.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.names = ("chroma_api_instance_a", "chroma_api_instance_b")
+        self.a = self._load(self.names[0])
+        self.b = self._load(self.names[1])
+
+    def tearDown(self):
+        for name in self.names:
+            sys.modules.pop(name, None)
+        self._tmp.cleanup()
+
+    def _load(self, name):
+        spec = importlib.util.spec_from_file_location(name, API_PATH)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        module.HERMES_HOME = self.home
+        return module
+
+    def test_two_module_instances_cannot_both_claim_one_name(self):
+        self.assertIsNot(
+            self.a._INDEX_LOCK, self.b._INDEX_LOCK, "the finding: per-instance locks"
+        )
+        a_read = threading.Event()
+        b_read = threading.Event()
+        barrier = threading.Barrier(2)
+        results: dict[str, dict] = {}
+        errors: list[str] = []
+
+        def run(module, key, mine, theirs):
+            original = module._read_index_for_update
+
+            def paused_read():
+                index = original()
+                mine.set()          # inside the read-modify-write window
+                theirs.wait(2.0)    # force the other writer into that window too
+                return index
+
+            module._read_index_for_update = paused_read
+            try:
+                barrier.wait(10)
+                results[key] = module.duplicate_skin(
+                    module.DuplicateRequest(
+                        to="fork",
+                        light={"background": "#101010"},
+                        dark={"background": "#000000"},
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001 - the test asserts none occur
+                errors.append(f"{key}: {exc!r}")
+
+        threads = [
+            threading.Thread(target=run, args=(self.a, "a", a_read, b_read)),
+            threading.Thread(target=run, args=(self.b, "b", b_read, a_read)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        self.assertFalse([t for t in threads if t.is_alive()], "a writer deadlocked")
+        self.assertEqual(errors, [])
+        names = sorted(result["name"] for result in results.values())
+        self.assertEqual(names, ["fork", "fork-2"], "the second fork must get a distinct name")
+        self.assertEqual(set(self.a._read_index()), set(names))
+        for name in names:
+            self.assertTrue((self.home / "skins" / f"{name}.yaml").is_file(), name)
+
+
+class SidecarSweepTests(BackendTestCase):
+    """R2-04: deleting a skin must leave no trace of its name in a side store."""
+
+    def test_deleting_a_skin_sweeps_pack_membership_overrides_and_transports(self):
+        api = self.api
+        api.import_skin(
+            api.ImportRequest(
+                name="alpha",
+                theme={"colors": {"background": "#101010"}},
+                description="Alpha",
+            )
+        )
+        api.export_pack(api.PackExportRequest(name="bundle", members=["alpha"]))
+        api._write_overrides({"alpha": {"light": {"background": "#222222"}, "authored": {}}})
+        api._mint_transport("alpha", "light", {"background": "#222222"})
+        api._mint_transport("alpha", "dark", {"background": "#333333"})
+        # A gateway alias is minted by the index, not by the fixed -light/-dark pair.
+        index = api._read_index_for_update()
+        index["alpha"]["gateway"]["alias"] = "alpha-custom"
+        api._write_index(index)
+        skins = Path(self.home) / "skins"
+        (skins / "alpha-custom.yaml").write_text("name: 'alpha-custom'\n", encoding="utf-8")
+
+        result = api.delete_skin("alpha")
+
+        self.assertTrue(result["ok"])
+        pack_path = api._pack_path("bundle")
+        self.assertTrue(pack_path.is_file(), "an emptied pack stays: it is the user's to remove")
+        self.assertEqual(json.loads(pack_path.read_text(encoding="utf-8"))["members"], [])
+        self.assertNotIn("alpha", api._read_overrides())
+        for name in (
+            "alpha-light", "alpha-dark", "alpha-custom",
+            "theme-picker-alpha-light", "theme-picker-alpha-dark",
+        ):
+            self.assertFalse((skins / f"{name}.yaml").exists(), f"{name} survived the delete")
+        # Nothing is silently unlinked: every moved file is recoverable in the trash.
+        self.assertEqual(len(list((skins / ".chroma" / "_trash").glob("*.yaml"))), 6)
+
+
+class ReconciliationReadTests(BackendTestCase):
+    """Accepted risk A2: read paths must never show a dead record as usable."""
+
+    def test_a_missing_record_is_not_presented_with_a_gateway(self):
+        self.api._write_index({
+            "ghost": {
+                "source": "chroma",
+                "label": "Ghost",
+                "gateway": {"light": "ghost-light", "dark": "ghost-dark"},
+            }
+        })
+        row = self.api.list_chroma_skins()["skins"][0]
+        self.assertTrue(row["missing"])
+        self.assertFalse(row["cliCapable"])
+        self.assertEqual(row["lightColors"], {})
+        self.assertEqual(row["gateway"], {}, "a skin with no file has no applicable transports")
+
+
 if __name__ == "__main__":
     unittest.main()
