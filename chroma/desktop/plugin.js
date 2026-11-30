@@ -1415,6 +1415,157 @@ async function listOwnedSkins(alive) {
   return owned
 }
 
+// Delivery: the host prefixes skins.changed; host.onEvent matches the full type (events.ts:31-47).
+const DELIVERY_EVENT = 'plugin.chroma.skins.changed'
+
+/** GET /pending is a single record for the resolved profile. */
+function pendingRecordsFor(reply, profile) {
+  if (!reply || reply.ok !== true) return []
+  if (reply.profile && reply.profile !== profile) return []
+  const record = reply.pending
+  if (!record || typeof record !== 'object' || !record.name) return []
+  if (record.profile && record.profile !== profile) return []
+  return [record]
+}
+
+/** POST /pending/ack carries the route's own body: {profile,name}. */
+function pendingAckBody(record, profile) {
+  return { profile, name: record.name }
+}
+
+/** Apply through applyScene, THEN ack; a throw leaves the record for the next mount. */
+async function applyThenAck(record, scene, ctx) {
+  // One ctx bundle, not six positional arguments: fewer parameters is also the
+  // gate's rule (AST_MAX_PARAMS), and every caller already holds this shape.
+  // The ACK names the profile the GET returned, not the pane's guess: /pending
+  // resolves it server-side and an ack for another profile answers 404.
+  const ackProfile = ctx.profile || host.state.profile.get() || 'default'
+  const nextMode = scene.modeSupport === 'dynamic' ? ctx.mode : scene.modeSupport
+  const applied = await applyScene(scene, nextMode, ctx.setActive, ctx.api)
+  if (applied === false) return false
+  await _rest('pending/ack', { method: 'POST', body: pendingAckBody(record, ackProfile) })
+  return true
+}
+
+/** Resolve a delivered name: the catalogue first, /skins once when it is new. */
+async function deliveryScene(name, alive) {
+  const known = knownSceneByName(name) || sceneForThemeName(name)
+  if (known) return known
+  if (!_rest) return null
+  try {
+    const rows = await listOwnedSkins(alive)
+    const row = rows && rows[name]
+    return row ? backendSceneFromRow(row) : null
+  } catch (e) {
+    return null
+  }
+}
+
+/** POST /skins/{name}/revert; a missing snapshot surfaces as 404. */
+async function revertOwnedSkin(name) {
+  if (!_rest) throw new Error(BACKEND_MISSING_MESSAGE)
+  return await _rest('skins/' + encodeURIComponent(name) + '/revert', { method: 'POST' })
+}
+
+function revertFailureNotice(error) {
+  const detail = String((error && (error.message || error.detail)) || error || '')
+  if (Number(error && error.status) === 404 && /no snapshot/i.test(detail)) {
+    return { disabled: true, message: 'No snapshot: this skin has no first state to restore.' }
+  }
+  return { disabled: false, message: 'Revert failed: ' + detail }
+}
+
+/** Only source: 'agent' rows have a first-state snapshot (chroma_tools.py:131,162). */
+function agentAuthoredRow(owned, name) {
+  const row = owned && owned[name]
+  return !!(row && row.source === 'agent')
+}
+
+// Delivery glue lives in named helpers so the gallery's operator footprint is unchanged.
+function useUnseen() { return useState([]) }
+function unseenHas(unseen, name) { return unseen.indexOf(name) >= 0 }
+function headerUnseenName(unseen, visibleSkins) {
+  return unseen.find(name => !visibleSkins.some(scene => scene.name === name)) || ''
+}
+
+/** Both ways of saying "I have seen it" clear the mark first, then ack. */
+async function markSeenIn(unseen, setUnseen, name, profile) {
+  if (!name || !unseenHas(unseen, name)) return
+  setUnseen(prev => prev.filter(item => item !== name))
+  if (!_rest) return
+  try {
+    await _rest('pending/ack', { method: 'POST', body: pendingAckBody({ name }, profile) })
+  } catch (e) {
+  }
+}
+/** One pending record: resolve, apply through the one applier, then ack. */
+async function receivePendingRecord(record, ctx) {
+  const scene = await deliveryScene(record.name, ctx.alive)
+  if (!ctx.alive.current || !scene) return false
+  return applyThenAck(record, scene, ctx)
+}
+
+/** A live frame is a nudge: paint it, leave the unseen mark for the user. */
+async function deliverLive(payload, ctx) {
+  if (!payload || !payload.name) return
+  if (payload.profile && payload.profile !== ctx.profile) return
+  const scene = await deliveryScene(payload.name, ctx.alive)
+  if (!ctx.alive.current || !scene) return
+  // A refused paint is a refused paint: it must not become an unhandled
+  // rejection inside a host event handler, and the mark rightly stays.
+  try {
+    await applyScene(scene, scene.modeSupport === 'dynamic' ? ctx.mode : scene.modeSupport,
+      ctx.setActive, ctx.api)
+  } catch (e) {
+  }
+  // Dedupe INSIDE the updater: this closure was captured on an earlier render,
+  // so its ctx.unseen can be stale and would add a second mark for one name.
+  ctx.setUnseen(prev => (prev.indexOf(payload.name) >= 0 ? prev : prev.concat([payload.name])))
+}
+/** A custom hook owns the drain so its arrows stay out of ThemePicker. */
+function useDeliveryDrain(ctx) {
+  useEffect(() => {
+    let alive = true
+    const drain = async () => {
+      if (!_rest) return
+      try {
+        const reply = await _rest('pending')
+        if (!alive) return
+        for (const record of pendingRecordsFor(reply, ctx.profile)) {
+          if (!alive || record.acked) continue
+          await receivePendingRecord(record, {
+            alive: ctx.alive, mode: ctx.mode, setActive: ctx.setActive, api: ctx.api,
+            profile: reply.profile || ctx.profile
+          })
+        }
+      } catch (e) {
+      }
+    }
+    drain()
+    return () => { alive = false }
+  }, [ctx.profile, ctx.importedTick])
+}
+
+/** The editor callback factory keeps the revert arrow out of ThemePicker too. */
+function editorRevertCallback(ctx) {
+  return (name, result) => restoreEditorFromResult(result, { name, ...ctx })
+}
+/** Refresh and remount the editor from the restored result envelope. */
+async function restoreEditorFromResult(result, ctx) {
+  if (!result || result.ok !== true) return
+  ctx.setEditorBusy('revert')
+  try {
+    await ctx.refreshOwned()
+    if (!ctx.alive.current) return
+    ctx.setImportedTick(n => n + 1)
+    ctx.setEditing(null)
+    ctx.setEditorEpoch(n => n + 1)
+    ctx.setAnnouncement('Reverted ' + ctx.name + ' to its first state.')
+  } finally {
+    if (ctx.alive.current) ctx.setEditorBusy(null)
+  }
+}
+
 /** Whether the Python half is mounted. Chroma's Desktop half works without it,
  *  but only the Python half can mint a real gateway skin or groom one, so the
  *  picker must be able to tell the user which of the two is actually running. */
@@ -3151,7 +3302,7 @@ function buildGroups(scenes, groupMode, userCategories) {
 // skin installed after this plugin was built shows up as soon as it is applied.
 // ---------------------------------------------------------------------------
 
-function useActiveSkin() {
+function useActiveSkin(onDelivery) {
   const profile = useValue(host.state.profile) || 'default'
   // The provider owns the applied name, so read it rather than watching the DOM
   // attribute it paints. A MutationObserver here duplicated state the hook
@@ -3181,9 +3332,18 @@ function useActiveSkin() {
       }
     })
 
+    // Agent delivery has a distinct wire type, so it gets its own listener and off().
+    const offDelivery = typeof onDelivery === 'function'
+      ? host.onEvent(DELIVERY_EVENT, event => {
+        if (!mounted) return
+        onDelivery(event && event.payload)
+      })
+      : () => {}
+
     return () => {
       mounted = false
       off()
+      offDelivery()
     }
   }, [profile])
 
@@ -3554,6 +3714,23 @@ function CliBadge({ scene, localScope }) {
   })
 }
 
+/** Reuses the existing badge classes; the dot fill is inline. */
+function UnseenMark({ name }) {
+  return jsxs('span', {
+    className: 'shrink-0 rounded px-1 text-[0.5rem] uppercase leading-4 tracking-wide',
+    style: { color: 'var(--ui-accent)' },
+    title: 'New from your agent: ' + (name || '') + ' — not acknowledged yet',
+    children: [
+      jsx('span', {
+        'aria-hidden': 'true',
+        className: 'mr-0.5 inline-block h-1.5 w-1.5 rounded-full',
+        style: { backgroundColor: 'var(--ui-accent)' }
+      }),
+      'unseen'
+    ]
+  })
+}
+
 /** How long a click-triggered preview holds before it reverts. */
 const PREVIEW_MS = 10000
 
@@ -3680,7 +3857,7 @@ function ThemeCardPalette({ lightStrip, darkStrip, shape, label }) {
 // scene carries an override, the `edited` marker. Plus either the ACTIVE badge or
 // the mode the skin supports. It sits INSIDE the card when the card has an edge
 // to sit in, and BENEATH it when it does not (a circle).
-function ThemeCardLabel({ scene, mode, active, localScope, showState, className, edited }) {
+function ThemeCardLabel({ scene, mode, active, localScope, showState, className, edited, unseen }) {
   const isActive = scene.name === active
   // Words, not glyphs. `⇄` / `☾` / `☀` are not in every font this pane may be
   // rendered with, and a missing glyph is an empty box on every card at once.
@@ -3714,6 +3891,8 @@ function ThemeCardLabel({ scene, mode, active, localScope, showState, className,
       children: 'edited'
     }))
   }
+  // The mark is additive; unmarked cards digest exactly as before.
+  if (unseen) parts.push(jsx(UnseenMark, { name: scene.name }))
   const bits = jsxs('span', { className: 'flex min-w-0 items-center gap-1', children: parts })
   return jsxs('div', { className, children: showState ? [bits, bit] : bits })
 }
@@ -4813,7 +4992,7 @@ function CategoryModal({ categories, skins, busy, title, onTitle, onCreate, erro
   })
 }
 
-function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose, onSave, onReset, onDuplicate, announcement }) {
+function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose, onSave, onReset, onDuplicate, announcement, agentAuthored, onReverted }) {
   const overlayRef = useRef(null)
   const sheetRef = useRef(null)
   useModalA11y({ overlayRef, sheetRef, onClose })
@@ -4849,6 +5028,28 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
   const [forking, setForking] = useState(false)
   const [forkName, setForkName] = useState('')
   const [forkError, setForkError] = useState('')
+  // Revert is only for agent-authored skins; one state drives busy, reason and live region.
+  const [revertState, setRevertState] = useState({ busy: false, reason: '', done: false })
+  const revertAlive = useRef(true)
+  useEffect(() => {
+    revertAlive.current = true
+    return () => { revertAlive.current = false }
+  }, [])
+  const doRevert = async () => {
+    if (!agentAuthored || revertState.busy || revertState.reason) return
+    setRevertState({ busy: true, reason: '', done: false })
+    try {
+      const result = await revertOwnedSkin(scene.name)
+      if (revertAlive.current) setRevertState({ busy: false, reason: '', done: true })
+      if (revertAlive.current && onReverted) onReverted(scene.name, result)
+    } catch (e) {
+      if (!revertAlive.current) return
+      const notice = revertFailureNotice(e)
+      setRevertState({ busy: false, reason: notice.message, done: false })
+    }
+  }
+  const revertAnnouncement = revertState.reason ||
+    (revertState.done ? 'Reverted ' + (scene.label || scene.name) + ' to its first state.' : '')
   const dirty = !modeDraftEqual(lightDraft, seedLight) || !modeDraftEqual(darkDraft, seedDark) || fontsDirty
   const changeRole = (modeKey, roleId, value) => {
     const setter = modeKey === 'light' ? setLightDraft : setDarkDraft
@@ -4906,7 +5107,7 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
     key: 'live',
     className: 'sr-only',
     'aria-live': 'polite',
-    children: announcement || ''
+    children: announcement || revertAnnouncement
   })
   return jsxs('div', {
     ref: overlayRef,
@@ -5048,7 +5249,10 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
               owned
                 ? 'Your own skin file. '
                 : (overridden ? 'An override exists for this skin. ' : 'No override yet. '),
-              dirty ? jsx('span', { style: { color: 'var(--ui-warn)' }, children: 'Unsaved changes.' }) : null
+              dirty ? jsx('span', { style: { color: 'var(--ui-warn)' }, children: 'Unsaved changes.' }) : null,
+              revertState.reason
+                ? jsx('span', { style: { color: 'var(--ui-error)' }, children: revertState.reason })
+                : null
             ]}),
             jsxs('div', { key: 'buttons', className: 'flex shrink-0 items-center gap-1', children: [
               forking
@@ -5108,6 +5312,18 @@ function EditorModal({ scene, overrides, owned, mode, busy, modes, caps, onClose
                     title: 'Delete your override and put the shipped palette back',
                     className: EDITOR_ACTION_CLASS,
                     children: busy === 'reset' ? 'Resetting…' : 'Reset'
+                  })
+                : null,
+              agentAuthored
+                ? jsx('button', {
+                    key: 'revert',
+                    type: 'button',
+                    disabled: !!busy || revertState.busy || !!revertState.reason,
+                    onClick: doRevert,
+                    title: revertState.reason || 'Restore the first state of this agent-authored skin',
+                    'aria-label': 'Revert ' + (scene.label || scene.name) + ' to its first state',
+                    className: EDITOR_ACTION_CLASS,
+                    children: revertState.busy ? 'Reverting…' : 'Revert'
                   })
                 : null,
               jsx('button', {
@@ -5198,7 +5414,7 @@ function FavoritesRail({ favorites, skins, mode, onApply, onRemove }) {
   })
 }
 
-function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, onDelete, onRename, onExport, previewing, previewUntil, onPreview, onStopPreview, shape, localScope, onEdit, onDuplicate, edited, categories, onSetCategory, favorited, onToggleFavorite }) {
+function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, onDelete, onRename, onExport, previewing, previewUntil, onPreview, onStopPreview, shape, localScope, onEdit, onDuplicate, edited, unseen, categories, onSetCategory, favorited, onToggleFavorite }) {
   // Both halves of the pair, always: every scene ships both modes now, and the
   // card shows them side by side rather than only the mode that happens to be
   // live.
@@ -5248,7 +5464,7 @@ function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, on
     : 'flex w-full items-center justify-between gap-1'
   const cardChildren = []
   if (shape !== 'circle') {
-    cardChildren.push(jsx(ThemeCardLabel, { scene, mode, active, localScope, showState: true, className: labelClass, edited }))
+    cardChildren.push(jsx(ThemeCardLabel, { scene, mode, active, localScope, showState: true, className: labelClass, edited, unseen }))
   }
   // The palette IS the preview, so the card names it (a concise text alternative);
   // in the editor the same component is called without a label and is decorative.
@@ -5283,6 +5499,13 @@ function ThemeCard({ scene, mode, active, applying, onApply, owned, managing, on
   // The gear appears only when the pane hands in an edit handler: a card with no
   // editor behind it must not offer the affordance.
   const boxChildren = [card, jsx(ThemeCardPreviewPill, { scene, previewing, previewUntil, onPreview, onStopPreview })]
+  // A circle has no label row, so its mark rides the frame.
+  if (unseen && shape === 'circle') {
+    boxChildren.push(jsx('span', {
+      className: 'absolute right-0 top-0 z-20 rounded bg-(--ui-bg-secondary) px-1',
+      children: jsx(UnseenMark, { name: scene.name })
+    }))
+  }
   // The action row is IN FLOW: the frame's last child. It cannot hang over the
   // card's edge, because it is not positioned at all. It rides the palette's
   // bottom band (the card fills the frame behind it), and the row itself takes no
@@ -5759,7 +5982,9 @@ class SkinBoundary extends Component {
 }
 
 function ThemePicker() {
-  const [active, setActive, live] = useActiveSkin()
+  // The delivery callback is a hoisted function declaration below: the hook
+  // registers it during render, but the host only invokes it after the render.
+  const [active, setActive, live] = useActiveSkin(receiveDelivery)
   const desktopTheme = useDesktopThemeApi()
   const [q, setQ] = useState('')
   // One polite announcement channel for the pane. Written on DISCRETE events
@@ -5999,6 +6224,18 @@ function ThemePicker() {
     refreshOwned()
     return () => { ownedAlive.current = false }
   }, [refreshOwned, importedTick])
+  // One unseen list, one ack door; state, drain and revert callback live in helpers.
+  const [unseen, setUnseen] = useUnseen()
+  const deliveryContext = {
+    profile, alive: ownedAlive, mode, setActive, api: desktopTheme,
+    unseen, setUnseen, importedTick
+  }
+  useDeliveryDrain(deliveryContext)
+
+  // Registered during render; the host invokes the delivery afterwards.
+  async function receiveDelivery(payload) {
+    await deliverLive(payload, deliveryContext)
+  }
 
   const removeSkin = async (name) => {
     if (managing) return
@@ -6305,6 +6542,8 @@ function ThemePicker() {
       if (api && typeof api.clearThemePreview === 'function') api.clearThemePreview()
     } catch (e) { }
     setPreview(null)
+    // Applying a delivered skin acknowledges it before the paint.
+    markSeenIn(unseen, setUnseen, scene.name, profile)
     const nextMode = scene.modeSupport === 'dynamic' ? mode : scene.modeSupport
     setApplying(scene.name)
     try {
@@ -6366,9 +6605,17 @@ function ThemePicker() {
   const openEditor = scene => {
     if (!scene) return
     stopPreview()
+    // Opening the editor also acknowledges the delivery.
+    markSeenIn(unseen, setUnseen, scene.name, profile)
     setEditing({ name: scene.name })
   }
   const closeEditor = () => setEditing(null)
+
+  // A restore rewrites the file, so refresh the catalogue and remount the draft.
+  const restoreEditorSkin = editorRevertCallback({
+    alive: ownedAlive, refreshOwned, setImportedTick, setEditing,
+    setEditorEpoch, setEditorBusy, setAnnouncement
+  })
 
   const saveEditor = async (name, palettes) => {
     if (editorBusy) return false
@@ -6892,6 +7139,8 @@ function ThemePicker() {
   const packsAvailable = SKINS.some(scene => scene && scene.pack)
   const visibleSkins = filterByPacks(filtered, enabledPacks)
   const groups = groupCards(visibleSkins, overrides, groupMode, categories)
+  // Cards carry their own mark; the header covers deliveries filtered off screen.
+  const headerUnseen = headerUnseenName(unseen, visibleSkins)
   // The pack chips are built from the catalogue, so a new pack appears by itself.
   const packIds = Array.from(new Set(SKINS.map(scene => scene && scene.pack).filter(p => p && p !== 'core')))
   const packTotals = {}
@@ -7062,7 +7311,8 @@ function ThemePicker() {
                     className: 'rounded border border-(--ui-stroke-secondary) px-1.5 py-0.5 text-[0.625rem] disabled:opacity-50',
                     children: exporting ? 'Exporting…' : 'Export all'
                   }),
-                  jsx(Badge, { variant: 'muted', title: 'Skins shown', children: `${visibleSkins.length}` })
+                  jsx(Badge, { variant: 'muted', title: 'Skins shown', children: `${visibleSkins.length}` }),
+                  headerUnseen ? jsx(UnseenMark, { name: headerUnseen }) : null
                 ]
               })
             ]
@@ -7284,6 +7534,7 @@ function ThemePicker() {
                               // The marker reads from the override map, and the
                               // card already carries the resolved palette.
                               edited: !!overrides[scene.name],
+                              unseen: unseenHas(unseen, scene.name),
                               favorited: favorites.indexOf(scene.name) >= 0,
                               onToggleFavorite: toggleFavorite,
                               shape,
@@ -7363,7 +7614,9 @@ function ThemePicker() {
             onClose: closeEditor,
             onSave: saveEditor,
             onReset: resetEditor,
-            onDuplicate: duplicateFromEditor
+            onDuplicate: duplicateFromEditor,
+            agentAuthored: agentAuthoredRow(owned, editingScene.name),
+            onReverted: restoreEditorSkin
           })
         : null
     ]
