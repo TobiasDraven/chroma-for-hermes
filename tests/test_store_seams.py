@@ -84,7 +84,7 @@ def test_tool_set_is_closed_and_registered_with_keywords():
         for key in ("name", "toolset", "schema", "handler"):
             assert key in other_kwargs, f"{other_kwargs.get('name')!r} is missing {key!r}"
         assert other_kwargs["toolset"] == "chroma"
-        assert other_kwargs["schema"]["type"] == "object"
+        assert other_kwargs["schema"]["parameters"]["type"] == "object"
         assert callable(other_kwargs["handler"])
         # The two arguments a positional call would swallow: each must hold its
         # OWN value, not the description or the emoji.
@@ -92,15 +92,31 @@ def test_tool_set_is_closed_and_registered_with_keywords():
         assert other_kwargs.get("requires_env") is None
         assert other_kwargs.get("is_async") is not True
 
-    # The closed schema, checked on the tool whose arguments a model must not be
-    # able to invent: an undeclared property is a caller's mistake the handler
+    # The shape the HOST reads, which a bare parameters object silently fails:
+    # ``schema.get("parameters")`` finds nothing and the sanitizer substitutes
+    # ``{}`` (``tools/registry.py:852-856``, ``tools/schema_sanitizer.py:141-144``),
+    # leaving the model a tool with no arguments. Asserted for EVERY registration,
+    # and the name inside the schema must match the name it was registered under.
+    for _args, other_kwargs in ctx.calls:
+        schema = other_kwargs["schema"]
+        assert set(schema) == {"name", "description", "parameters"}, (
+            f"{other_kwargs['name']!r} schema is {sorted(schema)}, not name/description/parameters"
+        )
+        assert schema["name"] == other_kwargs["name"], (
+            f"{other_kwargs['name']!r} carries schema name {schema['name']!r}"
+        )
+        assert schema["description"].strip(), f"{other_kwargs['name']!r} has no description"
+        assert schema["parameters"]["type"] == "object"
+        assert schema["parameters"]["additionalProperties"] is False
+
+    # The closed parameters, checked on the tool whose arguments a model must not
+    # be able to invent: an undeclared property is a caller's mistake the handler
     # ignores, so silence there would be a tool that "worked" and changed nothing.
     theme = next(kwargs for _args, kwargs in ctx.calls if kwargs.get("name") == "chroma_theme")
-    schema = theme["schema"]
-    assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == {"name", "background", "accent"}
-    for key in schema["required"]:
-        assert key in schema["properties"], f"{key!r} is required but undeclared"
+    params = theme["schema"]["parameters"]
+    assert set(params["required"]) == {"name", "background", "accent"}
+    for key in params["required"]:
+        assert key in params["properties"], f"{key!r} is required but undeclared"
 
     # The skill the manifest-adjacent contract promises: registered, and the
     # file it names is really there (the admission probe's stub ctx cannot

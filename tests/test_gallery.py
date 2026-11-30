@@ -340,8 +340,9 @@ def test_register_adds_the_gallery_with_keyword_arguments_only():
     assert callable(gallery["handler"])
     assert gallery["description"] == "List, search, apply or revert an existing Chroma skin."
     assert gallery["emoji"] == "🎨"
-    assert gallery["schema"]["required"] == ["action"]
-    assert "session_id" not in gallery["schema"]["properties"]
+    assert gallery["schema"]["name"] == GALLERY_TOOL_NAME
+    assert gallery["schema"]["parameters"]["required"] == ["action"]
+    assert "session_id" not in gallery["schema"]["parameters"]["properties"]
 
     signature = inspect.signature(chroma_gallery)
     assert signature.parameters["session_id"].kind is inspect.Parameter.KEYWORD_ONLY

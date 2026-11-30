@@ -25,12 +25,12 @@ __all__ = ["GALLERY_SCHEMA", "GALLERY_TOOL_NAME", "chroma_gallery"]
 
 GALLERY_TOOL_NAME = "chroma_gallery"
 
-GALLERY_SCHEMA = {
+# The outer {name, description, parameters} is the shape the HOST reads
+# (``tools/registry.py:852-856``, plugin guide step 3). Without it the model gets
+# an argument-less tool: the sanitizer substitutes ``{}`` for the missing
+# ``parameters`` (``tools/schema_sanitizer.py:141-144``).
+GALLERY_PARAMETERS = {
     "type": "object",
-    "description": (
-        "Browse, search, apply or revert an existing Chroma skin. Only apply and "
-        "revert write; deletion is not available from this tool."
-    ),
     "properties": {
         "action": {
             "type": "string",
@@ -66,6 +66,15 @@ GALLERY_SCHEMA = {
     },
     "required": ["action"],
     "additionalProperties": False,
+}
+
+GALLERY_SCHEMA = {
+    "name": GALLERY_TOOL_NAME,
+    "description": (
+        "Browse, search, apply or revert an existing Chroma skin. Only apply and "
+        "revert write; deletion is not available from this tool."
+    ),
+    "parameters": GALLERY_PARAMETERS,
 }
 
 _MAX_LIMIT = 200

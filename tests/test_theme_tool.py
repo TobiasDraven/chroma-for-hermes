@@ -114,17 +114,18 @@ def test_the_tool_registers_with_keywords_and_a_closed_schema():
 
     theme = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_theme")
     schema = theme["schema"]
-    assert_closed_schema(schema, {"name", "background", "accent"})
-    assert schema["properties"]["pack"]["enum"] == list(chroma_tools.ASSIGNABLE_PACKS)
-    assert schema["properties"]["energy"]["minimum"] == 0
-    assert schema["properties"]["energy"]["maximum"] == 5
+    assert_closed_schema(schema, {"name", "background", "accent"}, name="chroma_theme")
+    params = schema["parameters"]
+    assert params["properties"]["pack"]["enum"] == list(chroma_tools.ASSIGNABLE_PACKS)
+    assert params["properties"]["energy"]["minimum"] == 0
+    assert params["properties"]["energy"]["maximum"] == 5
 
     gallery = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_gallery")
-    assert_closed_schema(gallery["schema"], {"action"})
-    assert gallery["schema"]["properties"]["action"]["enum"] == [
+    assert_closed_schema(gallery["schema"], {"action"}, name="chroma_gallery")
+    assert gallery["schema"]["parameters"]["properties"]["action"]["enum"] == [
         "list", "categories", "apply", "revert", "delete",
     ]
-    assert "session_id" not in gallery["schema"]["properties"], "the host supplies it, not the model"
+    assert "session_id" not in gallery["schema"]["parameters"]["properties"], "the host supplies it, not the model"
 
 
 # --- the happy path --------------------------------------------------------

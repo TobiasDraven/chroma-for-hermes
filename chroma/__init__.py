@@ -55,13 +55,16 @@ _SKILL_NAME = "chroma-design"
 # Every field, its type, its default, and which are required (V2.3 §4). Closed:
 # an undeclared name is a caller's mistake, and the handler ignores what it does
 # not model, so silence there would be a tool that "worked" and changed nothing.
-_THEME_SCHEMA = {
+#
+# TWO layers, and the outer one is not decoration. The host reads a tool's
+# arguments from ``schema["parameters"]`` (``tools/registry.py:852-856``) and
+# puts ``{name, description, parameters}`` in front of the model, as the plugin
+# guide's "Step 3: write the tool schemas" shows. A bare parameters object at the
+# top level is a different document: ``schema.get("parameters")`` finds nothing,
+# ``tools/schema_sanitizer.py:141-144`` substitutes ``{}``, and the model is
+# handed a tool that takes no arguments at all — callable, and useless.
+_THEME_PARAMETERS = {
     "type": "object",
-    "description": (
-        "Create a Hermes skin from seed colours, or edit an existing skin in place. "
-        "Writes the skin file, its provenance record and both mode transports, and "
-        "returns the granted name with every palette correction it had to make."
-    ),
     "properties": {
         "name": {
             "type": "string",
@@ -151,6 +154,16 @@ _THEME_SCHEMA = {
     },
     "required": ["name", "background", "accent"],
     "additionalProperties": False,
+}
+
+_THEME_SCHEMA = {
+    "name": _THEME_TOOL_NAME,
+    "description": (
+        "Create a Hermes skin from seed colours, or edit an existing skin in place. "
+        "Writes the skin file, its provenance record and both mode transports, and "
+        "returns the granted name with every palette correction it had to make."
+    ),
+    "parameters": _THEME_PARAMETERS,
 }
 
 
