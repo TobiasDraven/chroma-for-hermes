@@ -39,8 +39,8 @@ Notable changes to Chroma are documented here. This project uses
   pending for the next mount, and the ack names the profile the route returned.
   A live `plugin.chroma.skins.changed` event applies at once and leaves an
   **unseen** mark on the card, which the user clears by opening the skin — the
-  card carries a badge, and the header carries a count while the card is off
-  screen. Applying, not merely arriving, is what makes the mark honest.
+  card carries a badge, and the header names the waiting skin while its card is
+  off screen. Applying, not merely arriving, is what makes the mark honest.
 - **Revert, offered only where a snapshot exists.** A skin authored by an agent
   carries `source: agent` in its record, and only then does the editor show
   Revert: it posts to `/skins/{name}/revert`, re-registers the restored label
@@ -70,6 +70,15 @@ Notable changes to Chroma are documented here. This project uses
   500-line gate. `chroma_skin_files.py` keeps the ordered writer and re-exports
   the moved names, so the path-loaded dashboard and every existing call site are
   untouched. No behaviour change; the test count is identical before and after.
+- **Version stamps move to `2.12.0` everywhere at once** — `VERSION`,
+  `chroma/plugin.yaml`, `chroma/dashboard/manifest.json`, and the built
+  `plugin.js` header that `scripts/regenerate.py` stamps from `VERSION`. The
+  package contract gate asserts all four agree, so a half-bumped release fails
+  locally instead of shipping.
+- **The pane's renderer state stays at ten `chroma-*` keys.** Pending is not one
+  of them: it lives in the sidecar, and the pane reads it through `GET /pending`.
+  A renderer key would survive a reload and re-apply a delivery the user already
+  dismissed on another profile.
 
 ### Removed
 
@@ -85,6 +94,13 @@ Notable changes to Chroma are documented here. This project uses
 
 ### Fixed
 
+- **The agent tools now hand the model their arguments.** Both registrations
+  passed a bare parameters object where the host reads `schema["parameters"]`
+  (`tools/registry.py`), and `tools/schema_sanitizer.py` substitutes `{}` for the
+  missing key — so the model received two tools that took no arguments and every
+  local gate still passed. The schemas now carry the documented outer shape
+  `{name, description, parameters}`; the contract helper checks both layers and
+  the seam test pins the outer shape of every registration.
 - **Display strings are bounded, refused by name, before any write.**
   `MAX_TITLE_CHARS = 80` for a category `title` and a skin `label`,
   `MAX_DESCRIPTION_CHARS = 600` for a `description`. Applies to category create

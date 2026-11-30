@@ -7,16 +7,17 @@ mint real gateway skins so the CLI and every connected Desktop follow a change.
 A hard fork of "Hermes Theme Picker" by Joshua Timothy (`jdtimothy/hermes-theme-picker`,
 MIT) — see `THIRD_PARTY_NOTICES.md`.
 
-Manifest: name `chroma`, submitted version **2.10.2**. `python
+Manifest: name `chroma`, release version **2.12.0**. `python
 scripts/check-package.py` requires `VERSION`, `chroma/plugin.yaml`,
 `chroma/dashboard/manifest.json` and both build stamps to agree at the pinned
 commit. The `chroma/` subdirectory of the repo root is the plugin package.
 
 ## Surfaces it registers
 
-Five registrations. All five are asserted by `tests/surfaces-regression.test.mjs`,
-because a past restructure removed several of them while every other test stayed
-green:
+Five Desktop registrations, plus two agent tools and one agent skill in the agent
+half. The five Desktop sites are asserted by `tests/surfaces-regression.test.mjs`
+(a past restructure removed several while every other test stayed green); the
+tool registrations are pinned by `tests/test_store_seams.py`:
 
 | Surface | Registration | Data |
 |:--|:--|:--|
@@ -46,6 +47,8 @@ ThemeProvider handoff and the app-owned storage keys are still in the build.
 | F8 | Adjust a skin's tint, value and brightness | open |
 | F9 | Interoperate with the official accent-picker plugin | open |
 | P0 | Picker shipped dead (missing React hook imports) | fixed |
+| A1 | Agent-authored skins (`chroma_theme`, `chroma_gallery`) | shipped in 2.12.0; `chroma_ping` removed |
+| A2 | Pending delivery, event ack and first-edit Revert | shipped in 2.12.0 |
 
 ## Backend contract
 
@@ -53,7 +56,7 @@ ThemeProvider handoff and the app-owned storage keys are still in the build.
 `/api/plugins/chroma/`. All responses are JSON, because JSON REST is the only
 channel the pane has back to the backend.
 
-Twenty-two routes, all JSON, mounted by the host at `/api/plugins/chroma/`
+Twenty-five routes, all JSON, mounted by the host at `/api/plugins/chroma/`
 (verify with `grep -c '@router\.' chroma/dashboard/plugin_api.py`):
 
 | Route | Semantics |
@@ -80,14 +83,40 @@ Twenty-two routes, all JSON, mounted by the host at `/api/plugins/chroma/`
 | `POST /packs/import` | `dryRun` classifies every skin `new` / `identical` / `collides` with the resolved name; confirm imports the whole bundle in one lock and rolls back a partial write |
 | `DELETE /packs/{slug}?withSkins=` | record only by default; `withSkins=true` trashes **owned** members through the same trash path and restores them if the index write fails |
 | `POST /trash/purge?retention_days=` | unlinks trashed files older than the retention (default `TRASH_RETENTION_DAYS = 30`); negative retention is a 400 |
+| `POST /skins/{name}/revert` | restores the first-edit snapshot in `.chroma/_originals/` and re-registers its label/category; 404 `no snapshot` when none exists |
+| `GET /pending` | this profile's pending delivery record (`acked` included), not an array, plus a `corrupt` flag |
+| `POST /pending/ack` | body `{profile, name}`; idempotent 200 when already acked, 404 for a name that is not pending; the pane acks only after a non-failing paint |
 
 Route order is load-bearing only for static POST subpaths: `POST
 /skins/rename` stays above every `/skins/{name}` route so a future `POST
-/skins/{name}` cannot shadow it. `POST /skins/duplicate` is also a static
+/skins/{name}` cannot shadow it. `POST /skins/{name}/revert` is a two-segment dynamic
+path with a static suffix, so it cannot shadow the static `POST
+/skins/rename`; `POST /skins/duplicate` is also a static
 literal; the dynamic `/skins/{name}` pair uses GET/PUT, so method matching keeps
 them distinct. `PUT /categories/order` is also a static literal; the dynamic
 `/categories/{cat_id}` pair uses PATCH/DELETE, so method matching keeps them
-distinct.
+distinct. `GET /pending` and `POST /pending/ack` are static literals.
+
+### Agent tools and delivery (2.12.0)
+
+`chroma_theme` writes a skin from seeds and optional name/category, derives
+the token set, updates the index and re-registers the label. `chroma_gallery`
+offers `list` / `categories` / `apply` / `revert`; `delete` is refused by
+design. Both tools are registered keyword-only in `chroma/__init__.py`, and
+the `chroma-design` skill is registered alongside them. A tool call writes
+`.chroma/pending.json`, emits `plugin.chroma.skins.changed`, and reports
+`applied: false` — the pane's ack is the only apply proof. The pane drains
+pending on mount, acks only after a paint that did not fail (a refused paint
+stays pending), and leaves an unseen mark on a live delivery until the user
+looks at it (card badge plus header indicator off screen). The editor offers
+Revert only for `source == 'agent'`; a missing snapshot disables it with a
+visible reason. Pending is a sidecar record, not a renderer state key.
+
+Each registration passes its schema in the shape the host reads —
+`{name, description, parameters}` — because the arguments come from
+`schema["parameters"]` (`tools/registry.py`) and the sanitizer substitutes `{}`
+for a missing one (`tools/schema_sanitizer.py`). A bare parameters object passes
+every test here and still reaches the model as a tool that takes no arguments.
 
 ### Display-string limits (2.11.2)
 

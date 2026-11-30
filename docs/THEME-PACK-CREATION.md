@@ -39,10 +39,13 @@ Read §4 and §5 before you write a palette. Read §6 before you believe it look
 One skin is one file. `skins-v2/<name>.yaml`. The file name equals the `name`; the
 gate fails otherwise.
 
-A skin belongs to **exactly one theme pack** (`pack`) and **exactly one category**
-(`category`). Not zero, not two. Packs are how the gallery shelves skins; categories
-are what a skin *is*, measured from its accent (§8). The pack is a curatorial
-decision; the category is a measurement.
+A skin in the `skins-v2/` catalogue belongs to exactly one theme pack
+(`pack`) and exactly one category (`category`) — not zero, not two. Packs are
+how the gallery shelves skins; categories are what a skin *is*, measured from
+its accent (§8). The pack is a curatorial decision; the category is a
+measurement. A skin authored by `chroma_theme` may be uncategorised: an
+unmatched `category` is never created, and the result carries a
+`category_suggestion` instead.
 
 A skin carries **both modes**. A light-only or dark-only skin is not a skin — it is
 half a promise. The one exception in the catalogue is a `provenance.derived` half,
@@ -450,6 +453,10 @@ from the mood.
 
 ## 10. Build recipe for an agent
 
+0. **Prefer the 2.12.0 tool path** (§10a) for a runtime skin: call
+   `chroma_theme` with the seeds and let `palette.py` derive the other 33
+   keys and measure the floors. The hand-built steps below still apply to a
+   new `skins-v2/` catalogue skin or a deliberate full-spectrum design.
 1. **Read** §5 (the ten), §6.2 (the ramp), and one existing skin in the pack you are
    joining.
 2. **Pick the room.** Decide mode-first: what is the floor, is it warm or cool, is
@@ -474,7 +481,23 @@ hermes plugins validate chroma
 
 8. **Look at it.** Open the editor on the new card in both modes. The gate cannot see
    that the accent vibrates or that the dim ink disappears at 12px.
-9. **Commit** one skin per commit, with the ten-surface table in the message.
+9. **Commit** one catalogue skin per commit, with the ten-surface table in the message.
+A tool-authored runtime skin is not committed to this repository.
+
+## 10a. The tool path (2.12.0)
+
+`chroma_theme` takes `name`, `background` and `accent` (required) plus
+optional `description`, `mode`, `secondary`, `foreground`, `pack`,
+`category`, `energy` (integer 0–5), `base`, `in_place` and `apply`. It writes
+the YAML, provenance entry (`source: agent`) and both transports, records a
+pending delivery, and returns `corrections` for every lightness move and a
+`category_suggestion` when the requested shelf does not exist. The rules in
+§5 and §6 are what it implements; the floors are enforced, not advisory.
+`chroma_gallery` lists, applies and reverts; it refuses `delete` by design.
+A first edit snapshots the original once, which is what Revert restores;
+a skin with no snapshot is refused by name. Agents never hand-author 43
+tokens for a runtime skin and never choose a filename — the tool mints the
+slug.
 
 ---
 

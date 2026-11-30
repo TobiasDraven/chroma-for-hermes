@@ -81,6 +81,13 @@ viewer took the frame), `pending` (recorded; nobody has taken it yet) or `no_ses
 process holds no plugin context to emit through). `applied` stays false in every case:
 only the pane's ack sets it, and the skin is on disk either way.
 
+The sidecar is `<skins>/.chroma/pending.json`, keyed by profile; pending is
+not a renderer storage key. The event is `plugin.chroma.skins.changed`. The
+pane drains pending on mount, acks only after a paint that did not fail
+(a refused paint stays pending), and leaves an unseen badge on a live
+delivery until the user looks at it — with a header indicator when the card
+is off screen. `applied` never becomes true from a tool call.
+
 ## Browsing and applying (chroma_gallery)
 
 `chroma_gallery` works the existing store; it never writes a skin of its own.
@@ -89,6 +96,8 @@ only the pane's ack sets it, and the skin is on disk either way.
   `category`, cap with `limit` (1..200).
 - `categories` returns each shelf with its id, title and skin count.
 - `apply` hands the skin to the host — Chroma paints nothing itself.
-- `revert` restores the first-edit snapshot, only for tool-edited skins.
+- `revert` restores the first-edit snapshot and re-registers the restored
+  identity; a skin with no snapshot is refused by name. The pane offers Revert
+  only for records with `source == 'agent'`.
 
 Deletion is not available from the tool: open the Chroma pane to delete a skin.

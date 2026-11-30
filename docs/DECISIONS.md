@@ -114,7 +114,7 @@ against a 400-file cap (`tools/plugin_guard.py:106`), and 282 of the 400 files
 were the catalogue and its generated transports — which the runtime never reads.
 The catalog entry now carries `subdir: chroma`, so the host resolves the entry to
 `repo#chroma` and sparse-clones `chroma/` alone
-(`hermes_cli/plugins_cmd_git.py:245-246`). The cap applies to the 15-file package
+(`hermes_cli/plugins_cmd_git.py:245-246`). The cap applies to the 24-file package
 instead of the 400-file tree, and adding theme packs no longer touches it.
 
 Cost, all of it deliberate: the repo root is no longer installable by URL, so
@@ -126,3 +126,25 @@ file expanded at install time; and an EXISTING install must be replaced with
 root with no `plugin.yaml`, publish it wholesale, leave
 `plugins/chroma/chroma/plugin.yaml`, and prune the Desktop half, which does not
 self-heal.
+
+## 14. Agent-authored skins get two tools and one skill (2.12.0 / V2.3)
+
+`chroma_theme` writes a skin from seeds; `chroma_gallery` lists, applies
+and reverts; the `chroma-design` skill carries the shared rules. Both tools
+are registered keyword-only in `chroma/__init__.py`. Cost: the manifest and
+catalog capabilities must name the tools, and the skill plus event names
+must be disclosed by hand because catalog rule 6 does not cover them.
+
+## 15. Delivery is recorded, never assumed (2.12.0)
+
+A tool call writes `<skins>/.chroma/pending.json` before emitting
+`plugin.chroma.skins.changed`; the host's socket ack is not an apply. The
+pane acks only after a paint that did not fail, so a refused paint stays
+pending and a closed pane receives on its next mount. Live deliveries leave
+an unseen mark cleared by looking. Cost: one more sidecar file and three
+more routes; renderer state stays at ten `chroma-*` keys.
+
+## 16. The temporary seam tool is not a feature (2.12.0)
+
+`chroma_ping` proved the P0 store seam and is removed in the release. Cost:
+exactly two tools to document and maintain.

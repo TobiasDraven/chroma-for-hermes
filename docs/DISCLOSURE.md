@@ -4,7 +4,7 @@
 > symbol in a named file, a `file:line` snapshot, or the command whose output
 > backs it. Anything the code cannot prove is marked `UNVERIFIED`.
 >
-> Line numbers are snapshots of the 2.10.x source of truth
+> Line numbers are snapshots of the 2.12.x source of truth
 > (`chroma/desktop/plugin.template.js`) and the shipped backend
 > (`chroma/dashboard/plugin_api.py`). Where a parallel edit can move them,
 > the audit command is given instead; locate by symbol.
@@ -41,9 +41,14 @@ The complete host-surface audit:
 grep -oE 'ctx\.[a-zA-Z_]+'  chroma/desktop/plugin.template.js | sort | uniq -c
   → ctx.register 7 (5 sites, one inside the theme loop), ctx.rest 1, ctx.storage 4
 grep -oE 'host\.[a-zA-Z_]+' chroma/desktop/plugin.template.js | sort | uniq -c
-  → request 3 (all config.set), onEvent 1 (skin.changed), navigate 2,
-    notify (numerous), state 10 (profile / gateway — read-only SDK atoms)
+  → request 3 (all config.set), onEvent 2 (`skin.changed` and
+    `plugin.chroma.skins.changed`), navigate 2, notify (numerous),
+    state (profile / gateway — read-only SDK atoms)
+Agent half: ctx.register_tool 2, ctx.register_skill 1, ctx.emit_to_session 1.
 ```
+
+`onEvent` is counted by call site (template L3321 and L3337); the L1418 match
+is a comment, not a third listener.
 
 **Appearance, handed to the provider.** Applying a scene calls
 `handThemeToProvider()` (`desktop/plugin.template.js`), which uses the SDK's
@@ -59,7 +64,7 @@ grep -nE 'documentElement|setProperty|hermes-boot|setTitleBarTheme|setNativeThem
 ```
 
 **An optional Python backend.** `chroma/dashboard/plugin_api.py` declares a
-FastAPI `APIRouter` mounted by the dashboard at `/api/plugins/chroma/`. All 20
+FastAPI `APIRouter` mounted by the dashboard at `/api/plugins/chroma/`. All 25
 routes (verify with `grep -n '^@router\.' chroma/dashboard/plugin_api.py`):
 
 ```text
@@ -69,14 +74,18 @@ DELETE /skins/{name}          GET    /schema                 DELETE /overrides/{
 GET    /skins/{name}          PUT    /skins/{name}           GET    /categories
 POST   /skins/duplicate       POST   /categories             DELETE /categories/{cat_id}
 GET    /packs                 POST   /packs/export           POST   /packs/import
-DELETE /packs/{slug}          POST   /trash/purge
+DELETE /packs/{slug}          POST   /trash/purge              PATCH  /categories/{cat_id}
+POST   /skins/{name}/revert   PUT    /categories/order         GET    /pending
+POST   /pending/ack
 ```
 
 The pane works **with no backend at all**: applying, previewing and browsing
 are local. Import, export, rename, delete, duplicate, the skin editor
 (`PUT /skins/{name}`), categories, packs and overrides need
 the backend; the UI says so rather than claiming a sync that did not happen.
-The route semantics, including orphan and force-delete rules, are in
+Pending delivery and revert need the backend routes, even though local apply,
+preview and browsing do not. The route semantics, including orphan and
+force-delete rules, are in
 `docs/SPEC.md` §"Backend contract".
 
 **Storage it owns.**
@@ -86,7 +95,9 @@ The route semantics, including orphan and force-delete rules, are in
   **runtime** gateway directory, not this repository's retired v1 `skins/`
   table; the build reads `skins-v2/` only.
 - `<HERMES_HOME>/skins/.chroma/` — the provenance index (`_index_path()`),
-  overrides, categories and packs records, and `_trash/` (`_trash_dir()`).
+  overrides, categories and packs records, `_trash/` (`_trash_dir()`),
+  `_originals/` (first-edit snapshots) and `pending.json` (deliveries keyed by
+  profile).
   Deletion *moves* a skin to the trash; only `POST /trash/purge` unlinks, at a
   30-day retention by default (`TRASH_RETENTION_DAYS`).
 - **Ten plugin-owned storage keys**, all `chroma-*`, written through the host's
@@ -110,6 +121,9 @@ The route semantics, including orphan and force-delete rules, are in
   Verify the inventory with:
   `grep -nE "^const (CHROMA_THEMES|CHROMA_SEEDED|OVERRIDES_MIRROR|CHROMA_APPEARANCE|APPLY_SCOPE|CARD_SHAPE|CARD_SIZE|GROUP_MODE|FAVORITES|PACKS)_KEY" chroma/desktop/plugin.template.js`
 
+Pending delivery is `<skins>/.chroma/pending.json`, a sidecar record; it is NOT
+one of the ten renderer keys.
+
 **No writes to the app's keys.** There are no `hermes-boot-*` keys anywhere in
 the renderer, and no `localStorage.setItem` targeting a `hermes-desktop-*`
 key. The only access to app-owned keys is a **read**:
@@ -124,7 +138,22 @@ filed as `NousResearch/hermes-agent#156281`
 
 **One host config write.** `host.request('config.set', { key: 'skin', … })`
 broadcasts the chosen skin to the CLI and connected Desktops. It is a host RPC,
-not a localStorage key. The renderer also listens for `skin.changed`.
+not a localStorage key. The renderer listens for `skin.changed` and for
+`plugin.chroma.skins.changed`; the agent half emits the latter with
+`ctx.emit_to_session` after writing the pending record.
+
+### Agent-authored skins and delivery (2.12.0)
+
+`chroma_theme` writes a skin, index entry and transports; `chroma_gallery`
+lists, applies and reverts (delete refused). A call writes the pending
+record keyed by profile before emitting `plugin.chroma.skins.changed`; the
+emit's boolean is a socket ack, never an apply, so tools report
+`applied: false`. The pane drains pending on mount, acks only after a paint
+that did not fail, and leaves an unseen mark on a live delivery until the
+user looks at it (card badge, plus header indicator off screen).
+`POST /skins/{name}/revert` restores the first-edit snapshot and
+re-registers the restored identity; the editor gates Revert on
+`source == 'agent'` and disables it with a visible reason on a 404 snapshot.
 
 ## 3. Network behaviour
 
@@ -145,6 +174,10 @@ Three kinds of traffic, and exactly one leaves the machine:
    header is sent; the answer is size-checked (1 MiB), parsed as JSON and never
    evaluated as code.
 
+Tool deliveries add a local session event through the host's
+`ctx.emit_to_session`; it opens no socket of its own and adds no network path
+beyond the three kinds above.
+
 No other external request exists. There is no update check and no analytics:
 `rg -n "(telemetry|analytics|updates)" chroma/desktop/plugin.template.js`
 matches comments about the storage mirror, not network code.
@@ -158,9 +191,11 @@ No `hermes-boot-*` key is read or written; no `hermes-desktop-*` key is written.
 
 The negative claim, from an audit of every host-API call the build makes: the
 only `ctx.` surface is `register`, `rest` and `storage`; the only `host.`
-methods are `request('config.set')`, `onEvent('skin.changed')`, `navigate`,
-`notify` and the read-only state atoms `host.state.profile` /
-`host.state.gateway` (audit commands in §2). Neither half calls a chat,
+methods are `request('config.set')`, `onEvent('skin.changed')` and
+`onEvent('plugin.chroma.skins.changed')`, `navigate`, `notify` and the
+read-only state atoms `host.state.profile` / `host.state.gateway` (audit
+commands in §2). The agent half adds `ctx.register_tool`, `ctx.register_skill`
+and `ctx.emit_to_session`; it opens no socket of its own. Neither half calls a chat,
 credential or telemetry API. What the SDK injects into the render context at
 runtime — and what `host.notify`/`host.navigate` do — is host-side code this
 repo does not compile, so exposure to data the plugin never asks for is:
@@ -184,10 +219,11 @@ constraining layout must be an inline style, which no host rebuild can drop.
 
 ## 6. What it does NOT do
 
-- **No agent tools, hooks or middleware.** Neither half contains
-  `register_tool`/`registerTool`, `register_hook`/`registerHook` or
-  `register_middleware`/`registerMiddleware`. The whole registration surface is
-  the five areas in §2 plus HTTP routes.
+- **Two agent tools, no hooks or middleware.** `chroma/__init__.py` registers
+  exactly `chroma_theme` and `chroma_gallery` with keyword-only
+  `ctx.register_tool` calls and the `chroma-design` skill with
+  `ctx.register_skill`; `chroma_ping` was removed in 2.12.0. Neither half
+  registers a hook or middleware. The five Desktop areas in §2 are unchanged.
 - **No hand-painted appearance.** No CSS custom property, root attribute,
   native-chrome hook or boot hint is written by Chroma. The provider owns all
   of it (`handThemeToProvider` in `desktop/plugin.template.js`).

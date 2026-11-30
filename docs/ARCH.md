@@ -18,6 +18,11 @@ plugin and not a duplicate of this file.
 | `tests/` | `node:test` suites, plus `pytest` for the backend |
 | `docs/` | this documentation set |
 | `rigour.yml` | quality-gate configuration (team standard; do not tune to pass) |
+| `chroma/__init__.py` | agent-plugin entry: two tools + `chroma-design` skill, keyword-only |
+| `chroma/chroma_tools.py`, `chroma/chroma_gallery.py` | the two tool handlers |
+| `chroma/chroma_delivery.py`, `chroma/chroma_pending.py` | pending sidecar + event emission + ack |
+| `chroma/chroma_store.py`, `chroma/palette.py`, `chroma/chroma_yaml.py`, `chroma/chroma_skin_files.py` | stdlib store/derivation/writer seams shared with the dashboard |
+| `chroma/skills/chroma-design/SKILL.md` | design rules read by the agent |
 
 ## Build pipeline
 
@@ -26,7 +31,7 @@ chroma/desktop/plugin.template.js ─(scripts/regenerate.py)─▶ chroma/deskto
         + skins-v2/ -> gateway-skins/ -> chroma/install/gateway-skins.json
 ```
 No backend built-ins have been part of that census since 2.6.0. The repo-root
-`gateway-skins/` tree is a build output; the 15-file package ships only the
+`gateway-skins/` tree is a build output; the 24-file package ships only the
 generated `chroma/install/gateway-skins.json`, which the installers expand at
 install time.
 
@@ -89,6 +94,24 @@ in `readAppearance`; the upstream SDK-gap request is
 `NousResearch/hermes-agent#156281`. See `docs/DISCLOSURE.md` §2 and
 `docs/SPEC.md` §"Storage keys".
 
+## Agent half and delivery (2.12.0)
+
+The agent half is standard-library only, because the admission probe imports
+it without FastAPI or Hermes packages. `chroma_theme` and `chroma_gallery`
+are registered with keyword-only `ctx.register_tool` calls; the
+`chroma-design` skill uses `ctx.register_skill`. A tool call writes the
+pending record FIRST into `<skins>/.chroma/pending.json` keyed by profile,
+then emits the bare `skins.changed` through `ctx.emit_to_session` (wire name
+`plugin.chroma.skins.changed`). The socket ack is not an apply. The pane
+drains `GET /pending` on mount, applies each unacked record through
+`applyScene` and calls `POST /pending/ack` only after a paint that did not
+fail; a refused paint stays pending. A live event paints immediately and
+leaves an UNSEEN mark (card badge, plus header indicator off screen) that
+the user clears by looking. `POST /skins/{name}/revert` restores the shared
+first-edit snapshot; the editor gates Revert on `source == 'agent'` and
+disables it with a stated reason on a 404 snapshot. Pending is sidecar
+state; the renderer still writes exactly ten `chroma-*` keys.
+
 ## Test architecture
 
 Every JS suite loads the SHIPPED `desktop/plugin.js` in a VM (`tests/helpers/load-plugin.mjs`),
@@ -109,10 +132,11 @@ foreign `tests` package is earlier on `PYTHONPATH`.
 
 ## Backend architecture
 
-- `APIRouter` with twenty routes, mounted at `/api/plugins/chroma/` (the full
+- `APIRouter` with twenty-five routes, mounted at `/api/plugins/chroma/` (the full
   table is in `docs/SPEC.md`). Static POST subpaths (`/skins/rename`,
   `/skins/duplicate`) are kept ahead of `/skins/{name}`; the dynamic pair uses
-  GET/PUT, so method matching keeps them distinct.
+  GET/PUT, so method matching keeps them distinct. `POST /skins/{name}/revert`
+  has a static suffix; `GET /pending` and `POST /pending/ack` are static literals.
 - Writes are atomic (`_atomic_write_text`) and a skin is written BEFORE its
   index entry, so a crash leaves an unindexed skin rather than an index entry
   pointing at nothing. `GET /skins` reports both `unindexed` files (a YAML with

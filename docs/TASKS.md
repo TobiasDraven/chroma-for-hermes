@@ -6,14 +6,10 @@ trigger that brings it back. Items already fixed in code are listed under
 `docs/PLANS/CHROMA-ROADMAP.md` holds the product roadmap;
 `docs/PLANS/CHROMA-IMPLEMENTATION.md` holds the campaign record.
 
-**In flight, 2026-11-29 — V2.2 campaign (release 2.11.0).** Review and bug-fix pass on
-HEAD `159d177`. Baseline measured, not remembered: node 315/315 pass · pytest 282 passed /
-4 skipped · check-package OK · check-packs OK · check-host-classes OK · `hermes plugins
-validate chroma` passed. Record: `docs/REVIEWS/v2.2/00-baseline.md`. Round 1 is seven
-read-only lanes writing `docs/REVIEWS/v2.2/R<N>-*.md`. Stage 3 of the campaign — the
-category lifecycle (`PATCH /categories/{id}`, `PUT /categories/order`, one-field create,
-rename/reorder in the manager, a delete confirm that names its cost, and pack import
-forbidden to overwrite a local title) — is the one feature in this release.
+**In flight, 2026-11-30 — V2.3 (release 2.12.0).** Agent-authored skins:
+`chroma_theme`, `chroma_gallery`, pending delivery and pane ack, first-edit
+Revert, and removal of `chroma_ping`. Re-run the full baseline at this HEAD
+before quoting pass counts; the 2.11.0 numbers recorded below are historical.
 
 ## Features
 
@@ -32,6 +28,10 @@ forbidden to overwrite a local title) — is the one feature in this release.
 | C3 — no purge path for the trash | **Closed.** `POST /trash/purge` unlinks trashed files older than `TRASH_RETENTION_DAYS` (default 30); a negative retention is refused. Triage still lists it as open at `docs/REVIEWS/ROAST-TRIAGE-2026-10-17.md` |
 | P0 — picker shipped dead (missing React hook imports) | Fixed; the VM harness now loads the shipped build and stubs only names it actually imports (`docs/ARCH.md` §"Test architecture") |
 | Catalog review items 1–4 | Fixed in 2.10.0/2.10.1: no hand-painted root tokens or native-chrome hooks; no writes to app-owned keys (one-shot seed read only); `tweakcnUrl` is https-on-tweakcn with the URL rebuilt from the slug; theme name/mode come from `useTheme()`, not a `MutationObserver`. See `docs/REVIEWS/PLUGINREVIEW1.md`, resolution note |
+| Agent-authored tools | Shipped in 2.12.0: `chroma_theme` writes, `chroma_gallery` lists/applies/reverts; `delete` refused by design |
+| Pending delivery and ack | Sidecar `pending.json` + `plugin.chroma.skins.changed`; ack only after a non-failing paint; UNSEEN mark until seen |
+| First-edit Revert | `POST /skins/{name}/revert`; editor gates on `source == 'agent'` and explains a missing snapshot |
+| `chroma_ping` | Temporary P0 seam-prover removed in 2.12.0; tools are exactly two |
 
 ## Verification the development host cannot perform
 

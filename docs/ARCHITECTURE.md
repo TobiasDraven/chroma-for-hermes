@@ -5,7 +5,9 @@
 > Its build sections (pair counts, the pair table, backend built-ins, the
 > Dynamic/Dark-only/Light-only grouping) are stale: since 2.6.0 the catalogue is
 > `skins-v2/` and the generator reads only that. Keep it for the upstream
-> reasoning, not for how the build works today.
+> reasoning, not for how the build works today. Its delivery story also
+> predates 2.12.0 (pending sidecar, event ack, agent tools); use
+> `docs/ARCH.md` §"Agent half and delivery" for the current one.
 
 
 How the Chroma works internally — written so the next maintainer (or a

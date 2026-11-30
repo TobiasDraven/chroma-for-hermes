@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/TobiasDraven/chroma-for-hermes/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TobiasDraven/chroma-for-hermes/ci.yml?branch=main&label=CI"></a>
   <a href="chroma/LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
-  <img alt="Version 2.10.2" src="https://img.shields.io/badge/version-2.10.2-6f42c1">
+  <img alt="Version 2.12.0" src="https://img.shields.io/badge/version-2.12.0-6f42c1">
   <img alt="94 skins" src="https://img.shields.io/badge/skins-94-ff5fa2">
   <img alt="JS suite" src="https://img.shields.io/badge/tests-JS%20suite-2ea44f">
   <img alt="Platforms" src="https://img.shields.io/badge/desktop-Windows%20%7C%20macOS%20%7C%20Linux-4c8eda">
@@ -38,6 +38,16 @@ A theme picker plugin for [Hermes Desktop](https://github.com/NousResearch/herme
 - **Packs in and out.** Export a selection as a pack and import it elsewhere. Deletes
   move files to `skins/.chroma/_trash/` instead of removing them, and a global cap refuses
   runaway imports with a clear message instead of filling the disk.
+
+**Agent-authored skins (2.12.0).** Ask Hermes for a theme: `chroma_theme`
+writes the skin, its provenance entry and both mode transports from two seed
+colours; `chroma_gallery` lists, applies and reverts skins (it refuses
+`delete` — deletion stays a human act in the pane). The tools come from the
+agent-plugin half, so install and enable BOTH halves — the Desktop half and
+the agent-plugin half; a Desktop-only install has no tools. A tool call writes
+a pending record under `HERMES_HOME/skins/.chroma/pending.json` and emits
+`plugin.chroma.skins.changed`. The pane applies it on the next mount, or
+immediately if it is open, and acks only after a paint that did not fail.
 
 <p align="center">
   <img src="docs/palette-strip.svg" alt="Twelve bundled skins, each shown once in its dark palette" width="100%">
@@ -111,7 +121,15 @@ Full, code-cited evidence is in [`docs/DISCLOSURE.md`](docs/DISCLOSURE.md).
   skin YAML and a `.chroma/` index live under `HERMES_HOME/skins/`; deletes
   move files to `skins/.chroma/_trash/`, and only `POST /trash/purge` unlinks.
   A repo-local `skins-v2/` catalogue is a build input, not a runtime write.
-- **Nothing else:** no agent tools, hooks or middleware, no credentials, no
+- **Agent delivery:** the pending record lives in the sidecar, not in the
+  renderer's ten `chroma-*` keys. A live delivery leaves an unseen mark
+  (card badge, plus a header indicator when the card is off screen) that
+  clears when the user looks at the skin. Revert is offered only for skins
+  with `source == 'agent'` and is disabled with a visible reason when no
+  first-edit snapshot exists.
+- **Agent surface:** two tools — `chroma_theme` (author a skin from seeds) and
+  `chroma_gallery` (list / categories / apply / revert) — and the
+  `chroma-design` skill. No hooks or middleware, no credentials, no
   shell or child process started by the plugin (optional install helpers are
   run deliberately by the user), no background daemon, no self-updater.
   Built with significant AI assistance; the maintainer is a hobby coder.
@@ -131,6 +149,9 @@ chroma/                    the shipped plugin package (what the catalog installs
   dashboard/
     plugin_api.py          FastAPI backend: skins, import, export, trash
     manifest.json           the backend half's manifest
+  skills/chroma-design/SKILL.md  the design rules the tools follow
+  chroma_store.py, chroma_tools.py, chroma_gallery.py, chroma_delivery.py,
+  chroma_pending.py, palette.py  the standard-library agent half
   install/                 platform installers for the plugin and its gateway transports
 skins-v2/                  the catalogue: one file per skin, both palettes (a build input)
 gateway-skins/             mode-locked transports, generated from the catalogue (a build output)

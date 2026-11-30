@@ -57,7 +57,7 @@ is not shipped until the build has been regenerated, and the template is the onl
 ```
 chroma/                   the shipped plugin package — the catalog installs THIS subdirectory
   plugin.yaml             manifest (id, version, entry points) — the plugin's contract with Desktop
-  __init__.py             agent-plugin entry point (hasYaml + hasInit)
+  __init__.py             agent-plugin entry: two tools + chroma-design skill
   README.md               the user-facing readme, including the install URLs
   LICENSE
   THIRD_PARTY_NOTICES.md  MIT credits for every idea copied from another project — update it when you copy
@@ -68,6 +68,9 @@ chroma/                   the shipped plugin package — the catalog installs TH
     plugin_api.py         FastAPI backend mounted at /api/plugins/chroma/ (skins, import, export, trash)
     manifest.json         the backend half's manifest
   install/                platform installers for the plugin and its gateway transports
+  chroma_tools.py / chroma_gallery.py / chroma_delivery.py / chroma_pending.py /
+  chroma_store.py / chroma_yaml.py / palette.py   stdlib agent half
+  skills/chroma-design/SKILL.md  the skill the tools point agents to
 VERSION                   version, mirrored into plugin.yaml
 skins-v2/                 the catalogue: one file per skin, both palettes (a build input)
 gateway-skins/            the mode-locked transports, generated from the catalogue (a build output)
@@ -120,6 +123,18 @@ rigour.yml                quality gates; committed; NEVER tuned to make a check 
    harness cannot catch it if it stubs the hook for you (see §5).
 7. **The backend `_hex` accepts only `#rrggbb` / `#rgb`.** Anything else must be normalised at the edge
    and the loss made visible, never silently dropped mid-pipeline.
+8. **Exactly two agent tools, and delivery is not an apply.** `chroma/__init__.py`
+   registers `chroma_theme` and `chroma_gallery` keyword-only; `chroma_ping` is
+   removed in 2.12.0. A tool call writes `<skins>/.chroma/pending.json` keyed by
+   profile, then emits `plugin.chroma.skins.changed`. The host's socket ack is not
+   an apply: tools report `applied: false`. Do not ack before painting — the pane
+   calls `POST /pending/ack` only after `applyScene` did not return `false`, which
+   is why a refused paint stays pending and is retried on the next mount. Revert
+   restores a first-edit snapshot; the editor offers it only for records with
+   `source == 'agent'` and disables it with a visible reason on a 404 snapshot.
+   **Why:** treating the emit boolean as a paint destroys a delivery the pane never
+   made; a tool-side delete or a revert of a skin with no first state bypasses the
+   pane's guards and has nothing to restore.
 
 ## 4. Serena is available — use it for structure, and claim the slot first
 
@@ -187,6 +202,13 @@ python scripts/check-host-classes.py   # a class we use that the HOST stylesheet
 hermes plugins validate chroma         # the plugin admission gate (LOCAL ONLY: no PyPI package carries it)
 rigour check --ci                      # quality gates (exit 1 = FAIL, 2 = no config)
 ```
+
+The 2.12.0 suites that must be present in the run are `tests/test_theme_tool.py`,
+`tests/test_gallery.py`, `tests/test_delivery.py`, `tests/test_revert.py`,
+`tests/test_store_seams.py`, `tests/test_palette.py` and the pane suite
+`tests/agent-delivery-pane.test.mjs`. The globs above run them; name each one in
+the report so a green step with a missing or empty suite is not mistaken for
+coverage. **Why:** a suite that died at import reads exactly like a passing one.
 
 **`node --test tests/` does not work — use the glob.** On Node 24.19.0 a bare directory argument
 is treated as a MODULE path, and the run exits 1 with "Cannot find module '…\tests'". The glob form
@@ -299,6 +321,12 @@ Behaviour-preserving work is proven, never asserted:
   must write; git is read-only for them (no stash/checkout/reset/add/commit); they may run tests but must
   not regenerate the build or edit the tree under review.
 - **Never report a flow as working from its first green step.** Walk every step of the user's path.
+- **Disclose skills and events by hand.** Catalog rule 6 covers tools, hooks,
+  middleware and environment variables only: a release with a tool surface must
+  also name `chroma-design` and `plugin.chroma.skins.changed` in both READMEs and
+  the catalog text, and remove temporary seam tools such as `chroma_ping` before
+  the version bump. **Why:** a manifest that advertises a removed tool fails
+  admission, and an undisclosed skill or event is invisible to the catalog review.
 
 ## 9. Known limitations, deliberate and documented
 

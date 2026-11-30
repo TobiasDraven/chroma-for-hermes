@@ -62,6 +62,14 @@ device connected to your gateway — including the CLI.
   screen) to apply the theme temporarily. A countdown shows the remaining time,
   and the theme reverts automatically when it reaches zero. Click again to stop
   early.
+- **Ask Hermes for a theme (2.12.0).** `chroma_theme` derives a whole skin
+  from two seed colours; `chroma_gallery` lists, applies and reverts skins.
+  A tool-written skin arrives through the pending sidecar and the
+  `plugin.chroma.skins.changed` event, not through a renderer state key. The
+  tools live in the agent-plugin half: install and enable BOTH halves — the
+  Desktop half and the agent-plugin half — or Hermes has no tools to call.
+- **Revert, when there is a first state.** The pane's editor offers Revert
+  only for agent-authored skins; with no snapshot it is disabled and says so.
 
 The plugin ships **94 skins**. Each one is a single file carrying a coordinated
 light palette, a dark palette and its font choice, so there are no single-mode
@@ -221,6 +229,24 @@ You can also set an installed gateway skin directly:
 hermes config set display.skin <theme-name>
 ```
 
+### Ask Hermes for a theme (tools)
+
+The tools are part of the agent-plugin half, not the Desktop UI. Install and
+enable BOTH halves — the Desktop half and the agent-plugin half — or Hermes
+has no tools to call; the terminal install above needs `hermes plugins enable
+chroma` before you can ask for a skin.
+
+An agent can call `chroma_theme` with a label (`name`), a background seed and
+an accent seed (optional `description`, `mode`, `secondary`, `foreground`,
+`pack`, `category`, `energy` 0–5, `base`, `in_place` and `apply`). It derives
+both palettes, writes the skin and its provenance record, and reports
+corrections and any `category_suggestion`. `chroma_gallery` offers `list`,
+`categories`, `apply` and `revert`; `delete` is refused by design — use the
+pane to delete a skin. A tool call records a delivery in the pending sidecar,
+so an open pane paints it (and leaves an unseen mark) and a closed one picks
+it up on its next mount. Tools never write a shipped `skins-v2/` file; the
+runtime skin lives under `HERMES_HOME/skins/`.
+
 ## Add your own skins
 
 Start with **`../docs/THEME-PACK-CREATION.md`** — it maps all 43 colour surfaces, states
@@ -314,12 +340,20 @@ the code-cited inventory is in [the repository's disclosure](../docs/DISCLOSURE.
   scope is "Everywhere". With the backend installed, skin YAML and a small
   `.chroma/` index live under your Hermes home's **runtime**
   `skins/` directory — not this repository's `skins-v2/` build input.
+  The pending delivery is a sidecar record
+  (`HERMES_HOME/skins/.chroma/pending.json`), not an eleventh `chroma-*`
+  storage key. Delivery emits `plugin.chroma.skins.changed`; the pane acks
+  only after a paint that did not fail, and clears an unseen mark when the
+  user looks at the skin. The agent half also registers the `chroma-design`
+  skill and the two tools named above.
 - **Reads:** the backend reads the Hermes skin directory. The only app-owned
   keys the renderer touches are **reads**: `hermes-desktop-user-themes-v1` once
   as a seed for older installs, and `hermes-desktop-theme-v2`, `-mode-v1` and
   the per-profile keys as a fallback when Chroma has no saved value. None is
   ever written. No credential store, no browser profile, no shell. The plugin
-  has no `requires_env` and no tools.
+  declares no `requires_env`. It registers exactly two agent tools
+  (`chroma_theme` and `chroma_gallery`) and the `chroma-design` skill;
+  deletion is not available from a tool.
 
 ## Project layout
 
@@ -404,13 +438,23 @@ gateway. **The default is "Everywhere"**, so a pick reaches your other devices
 until you say otherwise; switch the scope control to "This profile" to keep a
 pick local.
 
+**Q: Can an agent delete a skin for me?**
+A: No. `chroma_gallery` refuses `delete` by design. Delete from the pane,
+where the active-skin guard and the trash path live.
+
 **Q: Can I use Chroma without a gateway?**
 A: Yes. The local catalog works offline. The current Desktop applies and saves
 themes locally. Gateway sync is optional.
 
 **Q: How do I create my own skin?**
-A: Place a YAML file in `~/.hermes/skins/` and apply it once. It appears in the
-picker after that, not before. See [Add your own skins](#add-your-own-skins) above.
+A: Ask Hermes (see [Ask Hermes for a theme (tools)](#ask-hermes-for-a-theme-tools)
+above), place a YAML file in `~/.hermes/skins/` and apply it once, or add one
+to `skins-v2/` for the next build.
+
+**Q: I asked Hermes for a skin and it says it is written, but the pane shows a badge.**
+A: A tool call records and emits a delivery, not a paint; the pane acks only
+after a paint that did not fail. The badge (or header indicator when the card
+is off screen) clears when you look at the skin.
 
 ## How this was built
 
