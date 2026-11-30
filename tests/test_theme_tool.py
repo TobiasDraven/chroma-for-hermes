@@ -35,6 +35,8 @@ from chroma import chroma_store, chroma_tools, palette
 from chroma.chroma_skin_files import read_skin_yaml
 from chroma.chroma_tools import chroma_theme
 
+from tests.contract_cases import assert_closed_schema
+
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED = ROOT / "skins-v2" / "alabaster.yaml"
 
@@ -99,29 +101,6 @@ def _index(home: Path) -> dict:
 
 # --- registration ----------------------------------------------------------
 
-def _assert_closed_schema(schema: dict, required: set[str]) -> None:
-    """Every tool the plugin registers declares itself closed and self-describing.
-
-    One rule, applied to each tool: a model must be able to call it from the schema
-    alone — no second document, no untyped field, no optional field whose omission
-    is unexplained.
-    """
-    assert schema["type"] == "object"
-    assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == required
-    assert set(schema["required"]) <= set(schema["properties"])
-    assert "$ref" not in json.dumps(schema), "a $ref would need a second document"
-    for field, spec in schema["properties"].items():
-        assert "type" in spec, f"{field} declares no type"
-        assert spec.get("description"), f"{field} declares no description"
-        if field not in schema["required"]:
-            # An optional field must say what happens when it is omitted: either a
-            # declared default, or a described derivation (a seed absent is derived).
-            assert "default" in spec or "Default" in spec["description"], (
-                f"optional field {field} does not say what omitting it does"
-            )
-
-
 def test_the_tool_registers_with_keywords_and_a_closed_schema():
     ctx = FakeContext()
     chroma.register(ctx)
@@ -135,13 +114,13 @@ def test_the_tool_registers_with_keywords_and_a_closed_schema():
 
     theme = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_theme")
     schema = theme["schema"]
-    _assert_closed_schema(schema, {"name", "background", "accent"})
+    assert_closed_schema(schema, {"name", "background", "accent"})
     assert schema["properties"]["pack"]["enum"] == list(chroma_tools.ASSIGNABLE_PACKS)
     assert schema["properties"]["energy"]["minimum"] == 0
     assert schema["properties"]["energy"]["maximum"] == 5
 
     gallery = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_gallery")
-    _assert_closed_schema(gallery["schema"], {"action"})
+    assert_closed_schema(gallery["schema"], {"action"})
     assert gallery["schema"]["properties"]["action"]["enum"] == [
         "list", "categories", "apply", "revert", "delete",
     ]
