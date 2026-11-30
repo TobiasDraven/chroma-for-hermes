@@ -43,6 +43,7 @@ import os
 from pathlib import Path
 
 from .chroma_delivery import register_ctx as register_delivery_ctx
+from .chroma_gallery import GALLERY_SCHEMA, GALLERY_TOOL_NAME, chroma_gallery
 from .chroma_store import MAX_SKIN_NAME_CHARS, skins_dir
 from .chroma_tools import ASSIGNABLE_PACKS, handle_theme
 
@@ -200,6 +201,29 @@ def _ping(args: dict, **kwargs) -> str:
         )
 
 
+def _gallery(args: dict, **kwargs) -> str:
+    """Answer with JSON for the gallery, success and refusal alike. Never raises.
+
+    ``session_id`` comes from the host's kwargs, never from the model's
+    arguments: it is what the delivery emit targets, and it is not in the schema.
+    A failure here is ``store_error`` JSON, for the reason ``_ping`` documents.
+    """
+    try:
+        result = chroma_gallery(
+            **(args or {}), session_id=str(kwargs.get("session_id") or "")
+        )
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:  # the handler contract: error JSON, never a raise
+        return json.dumps(
+            {
+                "ok": False,
+                "action": str((args or {}).get("action") or ""),
+                "code": "store_error",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+
+
 def register(ctx) -> None:
     """Entry point the host calls with its plugin context. Synchronous, by design.
 
@@ -235,6 +259,16 @@ def register(ctx) -> None:
             "Create a Hermes skin from seed colours or edit an existing one in place: "
             "writes the skin file, its provenance record and both mode transports."
         ),
+        emoji="🎨",
+    )
+    # The browse/apply/revert path over the skins `chroma_theme` writes. Same
+    # keyword-only registration for the reason above.
+    ctx.register_tool(
+        name=GALLERY_TOOL_NAME,
+        toolset=_TOOLSET,
+        schema=GALLERY_SCHEMA,
+        handler=_gallery,
+        description="List, search, apply or revert an existing Chroma skin.",
         emoji="🎨",
     )
     ctx.register_skill(

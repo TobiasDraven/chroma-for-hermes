@@ -7,6 +7,16 @@ Notable changes to Chroma are documented here. This project uses
 
 ### Added
 
+- **`chroma_gallery`, the tool an agent calls to browse and re-apply skins.**
+  `list` reads the index and each skin's own file, filters by pack and category,
+  sorts by label and clamps its limit; `categories` keeps the built-ins first and
+  counts the store; `apply` resolves a label and hands it to the same `deliver()`
+  seam the pane uses, so the pending record has one owner; `revert` restores a
+  skin's first-edit snapshot, re-registers the label and category the restored
+  file carries, and re-applies it. `delete` is **refused by design**: the
+  active-skin guard and the transport sweep live in the dashboard module, and the
+  agent half may not import it — a second destructive path is the drift this repo
+  will not take. Deletion stays a human act in the pane.
 - **`chroma_theme`, the tool an agent calls to author a skin.** It takes two
   seed colours and optional name/category, derives the token set with
   `palette.py`, passes every refusal `plugin_api` enforces (name gate, title and

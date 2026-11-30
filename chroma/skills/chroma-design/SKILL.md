@@ -75,6 +75,20 @@ floor for these seeds), `store_unavailable` (no readable skins directory) and
 `internal_error` (anything unexpected; the message carries the exception class).
 Read the refusal, fix that field, call again — do not retry unchanged.
 
-`apply` defaults to true, but nothing is applied until P3b: a successful call reports
-`"delivery": "deferred"` and `"applied": false`, and the skin is on disk for the
-pane to pick up.
+`apply` defaults to true: a successful call records the delivery in the pending sidecar
+and nudges the session, then reports the honest outcome in `delivery` — `emitted` (a live
+viewer took the frame), `pending` (recorded; nobody has taken it yet) or `no_session` (this
+process holds no plugin context to emit through). `applied` stays false in every case:
+only the pane's ack sets it, and the skin is on disk either way.
+
+## Browsing and applying (chroma_gallery)
+
+`chroma_gallery` works the existing store; it never writes a skin of its own.
+
+- `list` returns `name`, `label`, `category` and `pack`; filter by `pack` and
+  `category`, cap with `limit` (1..200).
+- `categories` returns each shelf with its id, title and skin count.
+- `apply` hands the skin to the host — Chroma paints nothing itself.
+- `revert` restores the first-edit snapshot, only for tool-edited skins.
+
+Deletion is not available from the tool: open the Chroma pane to delete a skin.

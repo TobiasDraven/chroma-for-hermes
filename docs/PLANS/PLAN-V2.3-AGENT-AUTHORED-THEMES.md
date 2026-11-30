@@ -122,10 +122,29 @@ in_place         boolean  default false — true edits `base` itself
 apply            boolean  default true; false only saves
 ```
 
-**`chroma_gallery`** — `action: list | categories | apply | revert | delete`, plus `name`.
-`categories` returns `{id, title, count}` so the model can suggest from what exists.
-`delete` routes through the same function as the UI, so it keeps the active-skin refusal
-(`409`, `docs/SPEC.md:63`) and the move to `_trash/`.
+**`chroma_gallery`** — `action: list | categories | apply | revert` (plus `delete`, refused — see below),
+plus `name`, `pack`, `category`, `limit`.
+`categories` returns `{id, title, count}` so the model can suggest from what exists. `apply` routes
+through `deliver()` — the same seam the pane's apply uses — so the pending entry and the event are
+recorded by one owner.
+
+**Decision (2026-11-30) — the tool REFUSES `delete`, deliberately.** An earlier draft of this line said
+"routes through the same function as the UI". That function is `_sweep_skin_everywhere`
+(`chroma/dashboard/plugin_api.py:339`) and it is private to the dashboard module: it depends on the
+overrides lock, the packs dir, `_transport_path` and the trash journal. The agent half may not import
+`plugin_api` at all (the host's tool-registration guard refuses it), so routing through it means either
+extracting that whole web into the store — a P2-class refactor of a 4,092-line file, not a P3 slice —
+or writing a SECOND destructive delete path inside the tool. Two owners of "remove the user's skin" is
+exactly the drift that costs a user a theme. The tool therefore answers `delete_not_available` and names
+the pane. Deletion stays a human act in the UI, where the active-skin guard (`409`) and the transport
+sweep already live.
+
+**Decision (2026-11-30) — `revert` restores a first-edit snapshot, so only tool edits have one.**
+`chroma_tools` writes `<skins>/.chroma/_originals/<name>.yaml` before its first edit; the pane's
+`PUT /skins/{name}` does not. `revert` therefore refuses `no_snapshot` for a UI-edited skin, with a
+message that says which edit path creates one. **P4 prerequisite:** move that snapshot into the shared
+writer (`chroma_skin_files`) before the pane ships its Revert button — otherwise the button is dead for
+every skin the agent did not touch.
 
 ## 5. Delivery — never mistake a socket for a result
 
@@ -265,9 +284,16 @@ a skin must answer to those same limits rather than invent its own.
 | P2 Store | allocator, ordered write + rollback, `_originals`, sweep | Case/Unicode/core-name/collision cases never 409 and never duplicate a label; first edit writes exactly one snapshot; a second process cannot win the same name. **LANDED `bfd7c98` + `576ea12`** — allocator, one ordered write per skin with rollback, `.origins`, first-edit snapshot; writers split out of the store in `576ea12` when the file crossed the 500-line gate |
 | P3 Tools | `chroma_theme`, `chroma_gallery`, skill | Tool tests with a fake ctx: file, index, transports, event, refusal paths; in-place, revert, category suggestion. **PARTLY LANDED `ccdb00c`** — `chroma_theme` writes, indexes, derives, and answers every refusal `plugin_api` enforces; 22 tests. `chroma_gallery` and the authoring skill are still open |
 | P4 Delivery | module-scope handler, pending sidecar, ack, badge, Revert | Event applies the right name; pending clears once; a second profile is not repainted; a closed pane still receives; `regenerate.py` run and the built `plugin.js` committed. **AGENT HALF LANDED** (this change) — `chroma_delivery.py` emits the bare event name, the pending record is always written keyed by profile, `GET /pending` and `POST /pending/ack` serve it, 18 tests. The pane's apply-on-fetch, badge and Revert are open |
-| P5 Release | docs (SPEC/ARCH/DISCLOSURE/PACK-CREATION), CHANGELOG, `2.12.0`, catalog re-pin PR | All gates green; catalog entry updated; `chroma_ping` removed |
+| P5 Release | docs (SPEC/ARCH/DISCLOSURE/PACK-CREATION), CHANGELOG, `2.12.0`, catalog entry PREPARED (never submitted) | All gates green; the local catalog entry text is written into the repo; **no PR is opened against hermes** (Captain, 2026-11-30); `chroma_ping` removed |
 
-**Catalog entry, P5, enumerated.** The rule is `/docs/developer-guide/plugins/catalog-submission`
+**Captain's order (2026-11-30) — NO new PR on hermes.** The catalog submission below is therefore
+CANCELLED as an outward act. The text is prepared and kept in the repo so the decision stays reversible;
+nothing is pushed to `hermes` or to the catalog. The same order carries a second criterion: **every line of
+this plugin's code must conform to the official Hermes docs and guidance** — the host plugin developer
+guide, the SDK contract and `plugins validate`. P5's acceptance gains that audit, with the doc path cited
+per contract point.
+
+**Catalog entry text, P5, enumerated (PREPARED, NOT SUBMITTED).** The rule *would* be `/docs/developer-guide/plugins/catalog-submission`
 ("Updating your entry"), plus "SHA bumps are new PRs" — **not** `plugin-catalog/README.md:270-275`,
 which is the delisting section (earlier draft cited it wrongly). The PR carries: new 40-hex SHA,
 `version: "2.12.0"`, `capabilities.provides_tools: [chroma_theme, chroma_gallery]`, a rewritten

@@ -99,25 +99,18 @@ def _index(home: Path) -> dict:
 
 # --- registration ----------------------------------------------------------
 
-def test_the_tool_registers_with_keywords_and_a_closed_schema():
-    ctx = FakeContext()
-    chroma.register(ctx)
+def _assert_closed_schema(schema: dict, required: set[str]) -> None:
+    """Every tool the plugin registers declares itself closed and self-describing.
 
-    names = {kwargs["name"] for _args, kwargs in ctx.tools}
-    assert names == {"chroma_ping", "chroma_theme"}, f"unexpected tool set: {sorted(names)}"
-    for args, kwargs in ctx.tools:
-        assert args == (), f"{kwargs.get('name')}: register_tool took positional arguments {args!r}"
-
-    theme = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_theme")
-    assert theme["toolset"] == "chroma"
-    assert callable(theme["handler"])
-    schema = theme["schema"]
+    One rule, applied to each tool: a model must be able to call it from the schema
+    alone — no second document, no untyped field, no optional field whose omission
+    is unexplained.
+    """
     assert schema["type"] == "object"
     assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == {"name", "background", "accent"}
+    assert set(schema["required"]) == required
     assert set(schema["required"]) <= set(schema["properties"])
-    # No $ref anywhere: the model must not need a second document to read the tool.
-    assert "$ref" not in json.dumps(schema)
+    assert "$ref" not in json.dumps(schema), "a $ref would need a second document"
     for field, spec in schema["properties"].items():
         assert "type" in spec, f"{field} declares no type"
         assert spec.get("description"), f"{field} declares no description"
@@ -127,9 +120,32 @@ def test_the_tool_registers_with_keywords_and_a_closed_schema():
             assert "default" in spec or "Default" in spec["description"], (
                 f"optional field {field} does not say what omitting it does"
             )
+
+
+def test_the_tool_registers_with_keywords_and_a_closed_schema():
+    ctx = FakeContext()
+    chroma.register(ctx)
+
+    names = {kwargs["name"] for _args, kwargs in ctx.tools}
+    assert names == {"chroma_gallery", "chroma_ping", "chroma_theme"}, f"unexpected tool set: {sorted(names)}"
+    for args, kwargs in ctx.tools:
+        assert args == (), f"{kwargs.get('name')}: register_tool took positional arguments {args!r}"
+        assert kwargs["toolset"] == "chroma", kwargs.get("name")
+        assert callable(kwargs["handler"]), kwargs.get("name")
+
+    theme = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_theme")
+    schema = theme["schema"]
+    _assert_closed_schema(schema, {"name", "background", "accent"})
     assert schema["properties"]["pack"]["enum"] == list(chroma_tools.ASSIGNABLE_PACKS)
     assert schema["properties"]["energy"]["minimum"] == 0
     assert schema["properties"]["energy"]["maximum"] == 5
+
+    gallery = next(kwargs for _args, kwargs in ctx.tools if kwargs["name"] == "chroma_gallery")
+    _assert_closed_schema(gallery["schema"], {"action"})
+    assert gallery["schema"]["properties"]["action"]["enum"] == [
+        "list", "categories", "apply", "revert", "delete",
+    ]
+    assert "session_id" not in gallery["schema"]["properties"], "the host supplies it, not the model"
 
 
 # --- the happy path --------------------------------------------------------
