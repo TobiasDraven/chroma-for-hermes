@@ -106,7 +106,7 @@ def test_the_tool_registers_with_keywords_and_a_closed_schema():
     chroma.register(ctx)
 
     names = {kwargs["name"] for _args, kwargs in ctx.tools}
-    assert names == {"chroma_gallery", "chroma_ping", "chroma_theme"}, f"unexpected tool set: {sorted(names)}"
+    assert names == {"chroma_gallery", "chroma_theme"}, f"unexpected tool set: {sorted(names)}"
     for args, kwargs in ctx.tools:
         assert args == (), f"{kwargs.get('name')}: register_tool took positional arguments {args!r}"
         assert kwargs["toolset"] == "chroma", kwargs.get("name")

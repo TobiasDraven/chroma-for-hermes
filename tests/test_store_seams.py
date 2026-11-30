@@ -1,12 +1,15 @@
-"""P0 seams: the store extraction, and the one agent-side tool registered on it.
+"""Seams: the store extraction, the registration contract, the handler contract.
 
-Four checks, one per behaviour, no network and no real Hermes home:
+Six checks, one per behaviour, no network and no real Hermes home:
 
-* the tool is registered with KEYWORD arguments only — a positional
-  ``description`` binds to ``check_fn`` and a positional ``emoji`` to
-  ``requires_env``, silently (``hermes_cli/plugins_context.py:272-276``);
-* the handler returns JSON for success AND for failure, and never raises
-  (``/docs/developer-guide/plugins``);
+* exactly TWO tools are registered — ``chroma_theme`` and ``chroma_gallery``; the
+  temporary P0 seam-prover ``chroma_ping`` is gone in 2.12.0, and a set
+  comparison is what stops a third arriving unannounced;
+* every registration uses KEYWORD arguments only — a positional ``description``
+  binds to ``check_fn`` and a positional ``emoji`` to ``requires_env``, silently
+  (``hermes_cli/plugins_context.py:272-276``);
+* the host-facing gallery handler returns JSON text for success AND for failure,
+  and never raises (``/docs/developer-guide/plugins``);
 * ``chroma/chroma_store.py`` imports in an interpreter where FastAPI, pydantic
   and the Hermes packages do not exist — the admission probe's condition
   (``chroma/__init__.py:26-30``);
@@ -29,6 +32,8 @@ import chroma
 from chroma import chroma_store
 
 ROOT = Path(__file__).resolve().parents[1]
+
+TOOL_NAMES = {"chroma_theme", "chroma_gallery"}
 
 
 class RecordingContext:
@@ -57,35 +62,45 @@ def _json_or_fail(raw, where=""):
         raise AssertionError(f"{where or 'handler'} returned non-JSON: {raw!r}") from exc
 
 
-def test_tool_is_registered_with_keywords():
+def test_tool_set_is_closed_and_registered_with_keywords():
     ctx = RecordingContext()
 
     chroma.register(ctx)
 
-    # P3a registers a SECOND tool (`chroma_theme`) beside the P0 seam, so this
-    # selects the ping by name instead of counting calls; the keyword-only
-    # guarantee it pins is asserted across every registration below.
-    pings = [call for call in ctx.calls if call[1].get("name") == "chroma_ping"]
-    assert len(pings) == 1, f"expected exactly one chroma_ping registration, got {len(pings)}"
-    for other_args, _other_kwargs in ctx.calls:
-        assert other_args == (), f"a registration used positional argument(s) {other_args!r}"
-    args, kwargs = pings[0]
+    # The SET, not a count: `chroma_ping` was removed in 2.12.0, and a third
+    # tool arriving without a deliberate edit here is exactly what this catches.
+    names = [kwargs.get("name") for _args, kwargs in ctx.calls]
+    assert set(names) == TOOL_NAMES, f"unexpected tool set: {sorted(names)}"
+    assert len(names) == len(TOOL_NAMES), f"a tool was registered twice: {names}"
+
     # The defect this pins: `register_tool(name, toolset, schema, handler,
     # "a description")` binds the description to check_fn and raises nothing.
-    assert args == (), f"register_tool was called with positional argument(s) {args!r}"
-    for key in ("name", "toolset", "schema", "handler"):
-        assert key in kwargs, f"register_tool is missing the {key!r} keyword"
-    assert kwargs["name"] == "chroma_ping"
-    assert kwargs["toolset"] == "chroma"
-    assert callable(kwargs["handler"])
-    assert kwargs["schema"]["type"] == "object"
-    assert "path" in kwargs["schema"]["properties"]
-    assert kwargs["schema"]["required"] == []
-    # The two arguments a positional call would swallow: they must hold their
-    # OWN values, not the description/emoji.
-    assert kwargs.get("check_fn") is None
-    assert kwargs.get("requires_env") is None
-    assert kwargs.get("is_async") is not True
+    # Asserted across EVERY registration, so a new tool cannot slip the form in.
+    for other_args, other_kwargs in ctx.calls:
+        assert other_args == (), (
+            f"registration {other_kwargs.get('name')!r} used positional argument(s) "
+            f"{other_args!r}"
+        )
+        for key in ("name", "toolset", "schema", "handler"):
+            assert key in other_kwargs, f"{other_kwargs.get('name')!r} is missing {key!r}"
+        assert other_kwargs["toolset"] == "chroma"
+        assert other_kwargs["schema"]["type"] == "object"
+        assert callable(other_kwargs["handler"])
+        # The two arguments a positional call would swallow: each must hold its
+        # OWN value, not the description or the emoji.
+        assert other_kwargs.get("check_fn") is None
+        assert other_kwargs.get("requires_env") is None
+        assert other_kwargs.get("is_async") is not True
+
+    # The closed schema, checked on the tool whose arguments a model must not be
+    # able to invent: an undeclared property is a caller's mistake the handler
+    # ignores, so silence there would be a tool that "worked" and changed nothing.
+    theme = next(kwargs for _args, kwargs in ctx.calls if kwargs.get("name") == "chroma_theme")
+    schema = theme["schema"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"name", "background", "accent"}
+    for key in schema["required"]:
+        assert key in schema["properties"], f"{key!r} is required but undeclared"
 
     # The skill the manifest-adjacent contract promises: registered, and the
     # file it names is really there (the admission probe's stub ctx cannot
@@ -100,7 +115,7 @@ def test_tool_is_registered_with_keywords():
 def _assert_json_text(response, label: str) -> dict:
     """A handler must answer with JSON text: never raise, never return None.
 
-    Every assertion in the ping tests routes through this, so a handler that
+    Every assertion in the handler tests routes through this, so a handler that
     leaks an exception fails on the first call instead of on the third.
     """
     assert isinstance(response, str), (
@@ -109,52 +124,72 @@ def _assert_json_text(response, label: str) -> dict:
     return _json_or_fail(response, label)
 
 
-def test_handler_answers_json_on_the_happy_path():
-    """A plain call reports the resolved skins directory and whether it exists."""
-    payload = _assert_json_text(chroma._ping({}), "chroma_ping")
+def test_handler_answers_json_for_a_real_refusal():
+    """The real tool, no monkeypatch: an unknown action is refused as JSON.
+
+    This is the path a model reaches by inventing an action, and the one that
+    must never raise before the gallery's own guard runs.
+    """
+    payload = _assert_json_text(chroma._gallery({"action": "nonsense"}), "chroma_gallery")
+
+    assert payload["ok"] is False
+    assert payload["code"] == "bad_action"
+
+
+def test_handler_answers_json_on_the_happy_path(monkeypatch):
+    """A successful gallery call leaves the adapter as JSON text, not a dict.
+
+    The gallery's own result shape is ``tests/test_gallery.py``'s business; what
+    this pins is the adapter boundary the HOST calls — text out, always.
+    """
+    monkeypatch.setattr(
+        chroma, "chroma_gallery",
+        lambda **kwargs: {"ok": True, "action": "list", "count": 0, "total": 0, "skins": []},
+    )
+
+    payload = _assert_json_text(chroma._gallery({"action": "list"}), "chroma_gallery")
 
     assert payload["ok"] is True
-    assert payload["path"].endswith("skins")
-    assert "exists" in payload
-
-
-def test_handler_answers_json_for_an_unusable_path():
-    """A path that cannot be a directory is still answered, never raised.
-
-    ``\0`` is refused by the filesystem on every platform, so this reaches the
-    branch a tool call would reach with a malformed argument.
-    """
-    payload = _assert_json_text(chroma._ping({"path": "\u0000not-a-path"}), "chroma_ping bad path")
-
-    assert "ok" in payload
+    assert payload["action"] == "list"
 
 
 def test_handler_reports_a_broken_store_as_json(monkeypatch):
-    """The error branch, reached by breaking the resolver, not by guessing input.
+    """The error branch, reached by breaking the gallery, not by guessing input.
 
     A handler that propagates this exception kills the agent turn that called
     it, which is the failure this test exists to prevent.
     """
-    def explode(home=None):
+    def explode(**kwargs):
         raise RuntimeError("the store is gone")
 
-    monkeypatch.setattr(chroma, "skins_dir", explode)
+    monkeypatch.setattr(chroma, "chroma_gallery", explode)
 
-    payload = _assert_json_text(chroma._ping({}), "chroma_ping failure")
+    payload = _assert_json_text(chroma._gallery({"action": "list"}), "chroma_gallery failure")
 
     assert payload["ok"] is False
+    assert payload["code"] == "store_error"
     assert "the store is gone" in payload["error"]
 
 
-def test_handler_keeps_the_host_keyword_arguments():
-    """``session_id`` and ``conversation_id`` reach the handler through **kwargs.
+def test_handler_keeps_the_host_keyword_arguments(monkeypatch):
+    """``session_id`` reaches the tool, and ``conversation_id`` is tolerated.
 
-    The signature must tolerate them, or the host's dispatch raises before the
-    tool body runs.
+    The signature must accept them, or the host's dispatch raises before the
+    tool body runs; ``session_id`` is what a delivery emit targets, so losing it
+    silently would send a skin change to no session at all.
     """
-    response = chroma._ping({}, session_id="s-1", conversation_id="c-1")
+    seen: dict = {}
 
-    assert _assert_json_text(response, "chroma_ping direct")["ok"] is True
+    def capture(**kwargs):
+        seen.update(kwargs)
+        return {"ok": True, "action": "list", "count": 0, "total": 0, "skins": []}
+
+    monkeypatch.setattr(chroma, "chroma_gallery", capture)
+
+    response = chroma._gallery({"action": "list"}, session_id="s-1", conversation_id="c-1")
+
+    assert _assert_json_text(response, "chroma_gallery direct")["ok"] is True
+    assert seen.get("session_id") == "s-1", f"session_id was lost: {seen!r}"
 
 
 def _blocked_import_probe() -> str:

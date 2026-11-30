@@ -3,7 +3,7 @@
 Notable changes to Chroma are documented here. This project uses
 [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`.
 
-## [Unreleased]
+## [2.12.0] - 2026-11-30
 
 ### Added
 
@@ -33,14 +33,25 @@ Notable changes to Chroma are documented here. This project uses
 - **`GET /pending` and `POST /pending/ack`** in the dashboard, so the pane reads
   the record it has not taken and acks it exactly once. `ack_pending` is
   idempotent and 404s a name that is not pending.
+- **The pane drains the delivery queue, and acks only what it painted.** On
+  mount it reads `GET /pending` and applies each unacked record through the same
+  scene path the user's own click uses; a paint that throws leaves the record
+  pending for the next mount, and the ack names the profile the route returned.
+  A live `plugin.chroma.skins.changed` event applies at once and leaves an
+  **unseen** mark on the card, which the user clears by opening the skin — the
+  card carries a badge, and the header carries a count while the card is off
+  screen. Applying, not merely arriving, is what makes the mark honest.
+- **Revert, offered only where a snapshot exists.** A skin authored by an agent
+  carries `source: agent` in its record, and only then does the editor show
+  Revert: it posts to `/skins/{name}/revert`, re-registers the restored label
+  and category, and re-applies. With no snapshot the control is present,
+  disabled, and says why — a button that fails when pressed is worse than one
+  that explains itself.
 - **A store seam the agent half can import.** `chroma/chroma_store.py` holds the
   index, lock, name-gate and allocator primitives with the standard library
   only; the resolved skins directory is a parameter, so a tool and the dashboard
   can resolve it from different roots. `dashboard/plugin_api.py` delegates and
   keeps every route, path and status unchanged.
-- **`chroma_ping`, a temporary tool** proving an agent can reach the store from
-  a live session. Registered with keyword arguments only; it reports the
-  resolved skins directory, whether it exists, and never raises.
 - **A `chroma-design` skill** registered by the plugin, so the agent that
   authors a theme reads the same rules a human does.
 - **A palette engine the agent half can import.** `chroma/palette.py` converts
@@ -59,6 +70,16 @@ Notable changes to Chroma are documented here. This project uses
   500-line gate. `chroma_skin_files.py` keeps the ordered writer and re-exports
   the moved names, so the path-loaded dashboard and every existing call site are
   untouched. No behaviour change; the test count is identical before and after.
+
+### Removed
+
+- **`chroma_ping`, the temporary seam-prover of the P0 build.** It reported
+  where the skins live and whether the directory was readable — a diagnostic a
+  failure already gives the agent — and it sat in the catalogue as a third name
+  to maintain. `provides_tools` is now exactly `[chroma_theme, chroma_gallery]`,
+  and the registration, handler-contract and seam tests were retargeted onto
+  those two rather than dropped: the keyword-call guard, the never-raise guard
+  and the `session_id` pass-through are all still pinned.
 
 ## [2.11.2] - 2026-11-29
 

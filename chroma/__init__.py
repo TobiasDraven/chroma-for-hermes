@@ -29,46 +29,28 @@ deliberately has no Hermes packages available — so importing
 ``dashboard.plugin_api`` here would pull in FastAPI and could fail. The only
 local import is ``chroma_store``, which is standard library only.
 
-V2.3 P0 registers ONE temporary tool, ``chroma_ping``, to prove the agent half
-can reach the same store the dashboard writes. P3a adds ``chroma_theme`` — the
-tool that writes a real skin — beside it; ``chroma_ping`` stays until P5, because
-it is the proven live seam. The schema for ``chroma_theme`` lives here with the
-registration, not in the tool module: it is what the HOST shows the model.
+V2.3 registers exactly TWO tools: ``chroma_theme`` writes a skin, ``chroma_gallery``
+browses, applies and reverts one. The temporary ``chroma_ping`` seam-prover that
+stood beside them during the build is REMOVED in 2.12.0 — a tool that reports a
+directory teaches a model nothing it cannot learn from a failure, and an extra
+name in the catalogue is a surface nobody maintains. The schema for each tool
+lives here with its registration, not in the tool module: it is what the HOST
+shows the model.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 from .chroma_delivery import register_ctx as register_delivery_ctx
 from .chroma_gallery import GALLERY_SCHEMA, GALLERY_TOOL_NAME, chroma_gallery
-from .chroma_store import MAX_SKIN_NAME_CHARS, skins_dir
+from .chroma_store import MAX_SKIN_NAME_CHARS
 from .chroma_tools import ASSIGNABLE_PACKS, handle_theme
 
-_TOOL_NAME = "chroma_ping"
 _THEME_TOOL_NAME = "chroma_theme"
 _TOOLSET = "chroma"
 _SKILL_NAME = "chroma-design"
-
-_SCHEMA = {
-    "type": "object",
-    "description": (
-        "Report where Chroma keeps its Hermes skins and whether the directory is "
-        "present and readable. Read-only: it writes nothing."
-    ),
-    "properties": {
-        "path": {
-            "type": "string",
-            "description": (
-                "Optional skins directory to inspect instead of the resolved one "
-                "(<hermes home>/skins)."
-            ),
-        }
-    },
-    "required": [],
-}
 
 # Every field, its type, its default, and which are required (V2.3 §4). Closed:
 # an undeclared name is a caller's mistake, and the handler ignores what it does
@@ -172,41 +154,15 @@ _THEME_SCHEMA = {
 }
 
 
-def _ping(args: dict, **kwargs) -> str:
-    """Answer with JSON, for success AND for error alike. Never raises.
-
-    The host's contract (``/docs/developer-guide/plugins``): a tool handler
-    returns a JSON string and every exception becomes error JSON, because a raise
-    here is a dead turn for the user. ``**kwargs`` is how Hermes forwards
-    ``session_id``/``conversation_id``; the ping needs neither, and keeps the
-    keyword bag so the signature stays the documented one.
-    """
-    try:
-        requested = (args or {}).get("path")
-        target = Path(str(requested)).expanduser() if requested else skins_dir()
-        exists = target.is_dir()
-        readable = bool(exists and os.access(target, os.R_OK))
-        return json.dumps(
-            {
-                "ok": True,
-                "tool": _TOOL_NAME,
-                "path": str(target),
-                "exists": exists,
-                "readable": readable,
-            }
-        )
-    except Exception as exc:  # the handler contract: error JSON, never a raise
-        return json.dumps(
-            {"ok": False, "tool": _TOOL_NAME, "error": f"{type(exc).__name__}: {exc}"}
-        )
-
-
 def _gallery(args: dict, **kwargs) -> str:
     """Answer with JSON for the gallery, success and refusal alike. Never raises.
 
     ``session_id`` comes from the host's kwargs, never from the model's
     arguments: it is what the delivery emit targets, and it is not in the schema.
-    A failure here is ``store_error`` JSON, for the reason ``_ping`` documents.
+    A failure here is ``store_error`` JSON: the host's contract
+    (``/docs/developer-guide/plugins``) is that a handler returns JSON text and
+    every exception becomes error JSON, because a raise is a dead turn for the
+    user.
     """
     try:
         result = chroma_gallery(
@@ -233,19 +189,12 @@ def register(ctx) -> None:
     (``hermes_cli/plugins_context.py:272-276``), so a positional ``description``
     would bind to ``check_fn`` and a positional ``emoji`` to ``requires_env`` —
     silently, with no error at registration time. ``tests/test_store_seams.py``
-    pins the keyword form.
+    pins the keyword form, across EVERY registration, so a future tool cannot
+    slip a positional argument in beside the two that are checked here.
     """
     # Delivery needs the context LATER, from a tool handler that gets no ctx
     # argument: keep it here, before the first tool can be called.
     register_delivery_ctx(ctx)
-    ctx.register_tool(
-        name=_TOOL_NAME,
-        toolset=_TOOLSET,
-        schema=_SCHEMA,
-        handler=_ping,
-        description="Report where Chroma's skins live and whether the directory is readable.",
-        emoji="🎨",
-    )
     # The tool that writes a skin. `handle_theme` is the adapter the registry needs:
     # it returns the JSON TEXT the host requires, over `chroma_tools.chroma_theme`'s
     # contract dict (tools/registry.py:1059-1074). Every argument below is a keyword

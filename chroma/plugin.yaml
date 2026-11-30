@@ -32,10 +32,10 @@
 #                         package here would put Chroma back on the resolver path.
 #                         tests/test_dependency_contract.py is the permanent gate.
 name: chroma
-version: 2.11.2
+version: 2.12.0
 manifest_version: 1
 kind: standalone
-provides_tools: [chroma_ping, chroma_theme, chroma_gallery]
+provides_tools: [chroma_theme, chroma_gallery]
 provides_hooks: []
 requires_env: []
 requires_hermes: ">=0.22.2"

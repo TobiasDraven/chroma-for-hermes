@@ -330,7 +330,7 @@ def test_register_adds_the_gallery_with_keyword_arguments_only():
     chroma.register(ctx)
 
     names = {kwargs["name"] for _args, kwargs in ctx.tools}
-    assert names == {"chroma_ping", "chroma_theme", GALLERY_TOOL_NAME}
+    assert names == {"chroma_theme", GALLERY_TOOL_NAME}
     for args, kwargs in ctx.tools:
         assert args == (), f"{kwargs.get('name')}: register_tool took positionals {args!r}"
 
