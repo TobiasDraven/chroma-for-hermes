@@ -27,9 +27,9 @@ from typing import Any
 
 from . import palette
 from .chroma_delivery import deliver
-from .chroma_skin_files import (atomic_write_text, dump_skin_yaml, mint_owned_pair,
-                                pending_corrupt, read_skin_yaml, refuse_control_characters,
-                                write_skin_record)
+from .chroma_skin_files import (ORIGINALS_DIRNAME, atomic_write_text, dump_skin_yaml,
+                                mint_owned_pair, pending_corrupt, read_skin_yaml,
+                                refuse_control_characters, snapshot_original, write_skin_record)
 from .chroma_store import (MAX_SKIN_NAME_CHARS, SIDECAR_DIRNAME, IndexUnreadableError,
                            StoreRefused, index_lock, index_path, read_index_for_update,
                            skins_dir as store_skins_dir, slugify, write_index)
@@ -55,7 +55,8 @@ FONT_SANS = ('"Segoe WPC", "Segoe UI", -apple-system, BlinkMacSystemFont, '
              '"SF Pro Text", "SF Pro Display", system-ui, sans-serif, ' + _EMOJI)
 FONT_MONO = 'Menlo, Monaco, "SF Mono", "Courier Prime", monospace, ' + _EMOJI
 
-ORIGINALS_DIRNAME = "_originals"
+# `ORIGINALS_DIRNAME` is re-exported from chroma_skin_files: the snapshot's
+# location belongs to the shared writer now, not to the tool.
 _HEX_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
 # Floors are measured on rounded hex: 4.49 after a 4.5 walk is arithmetic, not failure.
 FLOOR_EPSILON = 0.01
@@ -207,13 +208,12 @@ def _find_skin(skins: Path, base: str) -> tuple[Path, str] | None:
 def _write_in_place(
     skins: Path, name: str, path: Path, record: dict[str, Any], *, label: str, category: str
 ) -> dict[str, Any]:
-    """Rewrite an existing skin, snapshotting the original exactly once.
+    """Rewrite an existing skin through the shared first-edit snapshot writer.
 
-    The snapshot is taken BEFORE the file moves and only when there is none: three edits
-    then a revert must return the FIRST state. It is the original BYTES, not a re-dump —
-    a revert that re-serialised would come back in a different key order.
+    ``snapshot_original`` takes the original BYTES before the file moves, only
+    once; three edits then a revert must return the FIRST state. The pane's PUT
+    calls the same function, so both edit paths produce the same snapshot.
     """
-    snapshot = skins / SIDECAR_DIRNAME / ORIGINALS_DIRNAME / f"{name}.yaml"
     with index_lock(skins):
         try:
             index = read_index_for_update(skins)
@@ -227,9 +227,7 @@ def _write_in_place(
         index_file = index_path(skins)
         prior_index = index_file.read_bytes() if index_file.is_file() else None
         prior_text = path.read_text(encoding="utf-8")
-        if not snapshot.is_file():
-            snapshot.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(snapshot, prior_text)
+        snapshot_original(skins, name)
 
         skin = dict(record)
         skin["name"] = name

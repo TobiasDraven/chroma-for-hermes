@@ -2366,6 +2366,9 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
         if merged_typography:
             data["typography"] = merged_typography
 
+        # ONE first-edit snapshot, owned by the shared writer and called by the
+        # tool's in-place writer too: the first state survives every later save.
+        _skin_files.snapshot_original(target.parent, clean)
         try:
             _atomic_write_text(target, _dump_skin_yaml(data))
         except OSError as exc:
@@ -2436,6 +2439,69 @@ def put_skin(name: str, req: ScenePaletteRequest) -> dict[str, Any]:
         "category": updated.get("category") or "",
         "typography": merged_typography,
     }
+
+
+def _reregister_restored(name: str, restored: dict[str, Any]) -> None:
+    """Apply the restored identity, under the caller's `_index_lock`.
+
+    The field list is the shared writer's, so the pane's revert and the gallery
+    tool's revert re-register the same state. `source` and `importedAt` stay.
+    """
+    try:
+        index = _read_index_for_update()
+    except IndexUnreadableError as exc:
+        raise _index_error(exc) from exc
+    entry = index.get(name)
+    if not isinstance(entry, dict):
+        return
+    _skin_files.register_restored_fields(entry, restored)
+    try:
+        _write_index(index)
+    except OSError as exc:
+        raise HTTPException(
+            500,
+            _safe_error(
+                exc,
+                "the skin was restored but its provenance index could not be "
+                "updated; the skin file was rolled back. Fix free space or "
+                "permissions and retry",
+            ),
+        ) from exc
+
+
+@router.post("/skins/{name}/revert")
+def revert_skin(name: str) -> dict[str, Any]:
+    """Put the first-edit snapshot back through the ONE shared restore helper.
+
+    The pane's PUT now writes that snapshot through `_skin_files.snapshot_original`,
+    so a skin edited HERE is revertible even when the agent never touched it.
+    One atomic write of the skin file is this module's broadcast: the gateway's
+    watcher sees it and every live surface follows (module docstring, lines 5-9).
+    """
+    clean = _editor_name(name, field="skin name", builtin_hint=False)
+    skins = _skins_dir()
+    target = skins / f"{clean}.yaml"
+    if not _skin_files.originals_path(skins, clean).is_file():
+        # A name with no skin at all is the usual unknown-name 404; a skin that
+        # has never been edited has the snapshot-specific one.
+        detail = (f"'{clean}' is not a skin Chroma manages" if not target.is_file()
+                  else f"no snapshot for {clean}")
+        raise HTTPException(404, detail)
+    if not target.is_file():
+        raise HTTPException(404, f"'{clean}' has no skin file")
+
+    with _index_lock():
+        try:
+            _skin_files.restore_snapshot(
+                skins, clean, target, write=_atomic_write_text,
+                reindex=lambda restored: _reregister_restored(clean, restored),
+            )
+        except OSError as exc:
+            raise HTTPException(
+                500, _safe_error(exc, "could not restore the skin file from its snapshot")
+            ) from exc
+    logger.info("reverted skin %s to its first-edit snapshot", clean)
+    return {"ok": True, "name": clean, "restored": True}
 
 
 @router.get("/overrides")

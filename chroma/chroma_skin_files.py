@@ -51,9 +51,99 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "refuse_control_characters", "yaml_scalar", "dump_skin_yaml",
     "read_skin_yaml", "mint_owned_pair", "write_owned_skin", "write_skin_record",
+    "ORIGINALS_DIRNAME", "originals_path", "snapshot_original", "restore_snapshot",
+    "register_restored_fields",
     "profile_name", "pending_path", "pending_state", "read_pending", "pending_corrupt",
     "write_pending", "ack_pending",
 ]
+
+# The first-edit snapshot: ONE per skin, written by whoever edits first. It lived
+# in chroma_tools until the pane gained an edit route; both halves now call the
+# same function here (§7.1: snapshot before write, in the same operation).
+ORIGINALS_DIRNAME = "_originals"
+
+
+def originals_path(skins: Path, name: str) -> Path:
+    """Where the first-edit snapshot of `name` lives, for both halves."""
+    return skins / SIDECAR_DIRNAME / ORIGINALS_DIRNAME / f"{name}.yaml"
+
+
+def snapshot_original(skins: Path, name: str) -> bool:
+    """Snapshot the CURRENT skin bytes, but only once — never overwrite.
+
+    The check and the write run under the caller's index lock (both the pane's
+    PUT and the tool's in-place writer hold one), so a second edit cannot replace
+    the first state with its own. The bytes, not a re-dump, are the point: a
+    revert must restore exactly what the file held before the FIRST edit.
+
+    Returns True when a snapshot was written, False when one already existed.
+    """
+    snapshot = originals_path(skins, name)
+    if snapshot.is_file():
+        return False
+    text = (skins / f"{name}.yaml").read_text(encoding="utf-8")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(snapshot, text)
+    return True
+
+
+def register_restored_fields(entry: dict[str, Any], restored: dict[str, Any]) -> bool:
+    """Copy the identity fields the restored FILE carries into an index entry.
+
+    The three fields and the non-empty rule live here so the gallery tool and the
+    pane's revert route re-register the same state through the same code.
+    `source` and `importedAt` are deliberately NOT touched (plan §7).
+    """
+    changed = False
+    for field in ("label", "category", "pack"):
+        value = restored.get(field)
+        if isinstance(value, str) and value and entry.get(field) != value:
+            entry[field] = value
+            changed = True
+    return changed
+
+
+def restore_snapshot(
+    skins: Path,
+    name: str,
+    path: Path,
+    *,
+    write: Callable[[Path, str], None] | None = None,
+    reindex: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any] | None:
+    """Put the first-edit snapshot back over `path`, keeping the snapshot.
+
+    This is the ONE restore for both callers: the pane's route and
+    ``chroma_gallery``'s revert. `write` is the caller's atomic writer — the
+    dashboard passes its module global so its own rebinding tests still see the
+    write — and `reindex` lets each caller update the index under ITS OWN lock
+    with `register_restored_fields`. A failure after the file moves rolls the
+    file back, so a refused revert is never half-applied.
+
+    Returns the parsed record (empty when the bytes are not parseable), or None
+    when there is no snapshot at all. The caller decides how to report that.
+    """
+    snapshot = originals_path(skins, name)
+    if not snapshot.is_file():
+        return None
+    original = snapshot.read_text(encoding="utf-8")
+    prior = path.read_text(encoding="utf-8") if path.is_file() else None
+    writer = write if write is not None else atomic_write_text
+    writer(path, original)
+    try:
+        try:
+            restored = read_skin_yaml(original)
+        except ValueError:
+            restored = {}
+        if reindex is not None and restored:
+            reindex(restored)
+    except BaseException:
+        if prior is not None:
+            writer(path, prior)
+        else:
+            path.unlink(missing_ok=True)
+        raise
+    return restored
 
 
 # The YAML codec and the pending sidecar live in their own modules: both are

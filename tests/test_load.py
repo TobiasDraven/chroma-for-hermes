@@ -226,16 +226,26 @@ def test_single_get_does_not_read_the_whole_store(store: LoadStore):
 
 
 def test_put_touches_one_skin_and_its_index_only(store: LoadStore):
-    """A save must not rewrite the directory: one skin, its transports, the index."""
+    """A save must not rewrite the directory: one skin, its transports, the index.
+
+    Since V2.3 the FIRST save also keeps that skin's first state, so it adds
+    exactly one file — `_originals/<name>.yaml` — which is part of THIS skin's
+    footprint. The invariant is unchanged in spirit and now sharper: the added
+    set is pinned exactly, the snapshot must hold the bytes the save replaced,
+    and a SECOND save may add nothing and must not disturb the first state.
+    """
     target = store.names[-1]
+    skin_rel = f"skins/{target}.yaml"
+    original_rel = f"skins/.chroma/_originals/{target}.yaml"
     # The two derived single-mode transports are part of THIS skin's footprint
     # (the Desktop reads only `colors`); the defect this catches is a save that
     # touches somebody else's skin or every file in the store.
     expected = {
         INDEX_REL,
-        f"skins/{target}.yaml",
+        skin_rel,
         f"skins/{target}-light.yaml",
         f"skins/{target}-dark.yaml",
+        original_rel,
     }
     before = _snapshot(store.home)
     response = store.client.put(
@@ -255,5 +265,16 @@ def test_put_touches_one_skin_and_its_index_only(store: LoadStore):
         f"{sorted(unexpected)[:10]}"
     )
     assert INDEX_REL in changed, "the provenance index did not change"
-    assert f"skins/{target}.yaml" in changed, f"the skin file for {target} did not change"
-    assert set(before) == set(after), "PUT added or removed a file in the store"
+    assert skin_rel in changed, f"the skin file for {target} did not change"
+
+    added = set(after) - set(before)
+    assert added == {original_rel}, f"the first save added {sorted(added)}"
+    assert after[original_rel][1] == before[skin_rel][1], (
+        "the snapshot is not the state the save replaced"
+    )
+
+    second = store.client.put(f"/skins/{target}", json={"light": {"ui_accent": "#0f0f0f"}})
+    assert second.status_code == 200, second.text
+    third = _snapshot(store.home)
+    assert set(third) == set(after), "a second save added or removed a file in the store"
+    assert third[original_rel] == after[original_rel], "a second save replaced the first state"
